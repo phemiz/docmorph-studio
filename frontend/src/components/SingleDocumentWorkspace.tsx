@@ -65,7 +65,19 @@ function getFormatIcon(ext: string) {
     case 'md':
       return FileCode
     case 'pptx':
+    case 'ppt':
+    case 'ppsx':
+    case 'pps':
+    case 'potx':
+    case 'pptm':
+    case 'odp':
       return Presentation
+    case 'cdr':
+    case 'cdt':
+    case 'cmx':
+    case 'psd':
+    case 'psb':
+      return ImageIcon
     case 'xlsx':
     case 'csv':
       return FileSpreadsheet

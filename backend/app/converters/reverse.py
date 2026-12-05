@@ -1485,6 +1485,14 @@ def convert_pdf_to_doc(
     target = target_format.lower().lstrip(".")
     mode = (mode or "exact").lower()
 
+    if target == "psd":
+        from app.converters.design_formats import pdf_to_psd
+        return pdf_to_psd(pdf_path, output_path, options=options, warnings=warnings)
+
+    if target == "cdr":
+        from app.converters.design_formats import pdf_to_cdr
+        return pdf_to_cdr(pdf_path, output_path, warnings=warnings)
+
     # Auto-detect scanned PDF -> trigger OCR if auto_ocr=True
     use_ocr = (mode == "ocr")
     if not use_ocr and options.auto_ocr:
@@ -1510,6 +1518,12 @@ def convert_pdf_to_doc(
             _build_rtf_from_structured(pages_data, output_path)
         elif target == "pptx":
             _build_pptx_from_structured(pages_data, output_path, options)
+        elif target == "ppt":
+            from app.utils.office import ppt_convert
+            with tempfile.TemporaryDirectory(prefix="docmorph_ppt_") as tmpdir:
+                tmp_pptx = Path(tmpdir) / f"{pdf_path.stem}.pptx"
+                _build_pptx_from_structured(pages_data, tmp_pptx, options)
+                ppt_convert(tmp_pptx, output_path, "ppt")
         elif target in ("md", "txt"):
             _build_md_or_txt_from_structured(pages_data, output_path, is_md=(target == "md"))
         else:
@@ -1576,6 +1590,12 @@ def convert_pdf_to_doc(
         _build_rtf_from_structured(pages_data, output_path)
     elif target == "pptx":
         _build_pptx_from_structured(pages_data, output_path, options)
+    elif target == "ppt":
+        from app.utils.office import ppt_convert
+        with tempfile.TemporaryDirectory(prefix="docmorph_ppt_") as tmpdir:
+            tmp_pptx = Path(tmpdir) / f"{pdf_path.stem}.pptx"
+            _build_pptx_from_structured(pages_data, tmp_pptx, options)
+            ppt_convert(tmp_pptx, output_path, "ppt")
     elif target in ("md", "txt"):
         _build_md_or_txt_from_structured(pages_data, output_path, is_md=(target == "md"))
     else:
@@ -1596,6 +1616,28 @@ def convert_doc_to_doc(
     warnings = warnings if warnings is not None else []
     src_ext = input_path.suffix.lower().lstrip(".")
     tgt_ext = target_format.lower().lstrip(".")
+
+    # Fast native PowerPoint / CorelDRAW / Word COM paths
+    ppt_src = {"ppt", "pptx", "ppsx", "pps", "potx", "pptm", "odp"}
+    ppt_tgt = {"pptx", "ppt", "ppsx", "potx", "odp"}
+    if src_ext in ppt_src and tgt_ext in ppt_tgt:
+        try:
+            from app.utils.office import ppt_convert
+            ppt_convert(input_path, output_path, tgt_ext)
+            if output_path.exists() and output_path.stat().st_size > 0:
+                return output_path
+        except Exception as exc:
+            warnings.append(f"Direct PowerPoint conversion fallback via PDF pipeline ({exc})")
+
+    cdr_src = {"cdr", "cdt", "cmx"}
+    if src_ext in cdr_src and tgt_ext in ("cdr", "cdt", "cmx"):
+        try:
+            from app.utils.office import coreldraw_convert
+            coreldraw_convert(input_path, output_path, tgt_ext)
+            if output_path.exists() and output_path.stat().st_size > 0:
+                return output_path
+        except Exception as exc:
+            warnings.append(f"Direct CorelDRAW conversion fallback ({exc})")
 
     # Fast native Word COM path for Word-compatible document formats
     word_src = {"docx", "doc", "rtf", "odt", "html", "htm"}

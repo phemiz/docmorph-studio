@@ -401,6 +401,21 @@ def inspect_document(file_path: Path, file_id: str, original_filename: str) -> I
             preview_pages=previews,
         )
 
+    if ext in ("psd", "psb"):
+        from app.converters.design_formats import inspect_psd
+        page_count, is_scanned, fp, previews = inspect_psd(file_path, file_id)
+        return InspectResponse(
+            file_id=file_id,
+            filename=original_filename,
+            ext=ext,
+            size_bytes=size_bytes,
+            page_count=page_count,
+            is_scanned=is_scanned,
+            fingerprint=fp,
+            recommended_targets=recommended,
+            preview_pages=previews,
+        )
+
     # For non-PDF documents, convert to a temp PDF to generate accurate visual previews & fingerprint
     from app.converters.forward import convert_to_pdf
 

@@ -18,7 +18,9 @@ from app.models import ConversionOptions
 from app.utils.fonts import parse_page_range, resolve_font_name
 from app.utils.office import (
     excel_to_pdf_com,
+    find_libreoffice_exe,
     html_to_pdf_chrome,
+    libreoffice_convert,
     ppt_to_pdf_com,
     word_convert,
 )
@@ -607,20 +609,44 @@ def convert_to_pdf(
             _slice_pdf_pages(output_pdf_path, options.page_range)
             return output_pdf_path
 
-    if ext == "pptx":
+    if ext in ("psd", "psb"):
+        from app.converters.design_formats import psd_to_pdf
+        psd_to_pdf(input_path, output_pdf_path, options=options, warnings=warnings)
+        _slice_pdf_pages(output_pdf_path, options.page_range)
+        return output_pdf_path
+
+    if ext in ("cdr", "cdt", "cmx"):
+        from app.converters.design_formats import cdr_to_pdf
+        cdr_to_pdf(input_path, output_pdf_path, options=options, warnings=warnings)
+        _slice_pdf_pages(output_pdf_path, options.page_range)
+        return output_pdf_path
+
+    if ext in ("pptx", "ppt", "ppsx", "pps", "potx", "pptm", "odp"):
         try:
             ppt_to_pdf_com(input_path, output_pdf_path)
             if output_pdf_path.exists() and output_pdf_path.stat().st_size > 0:
                 _slice_pdf_pages(output_pdf_path, options.page_range)
                 return output_pdf_path
         except Exception as exc:
-            warnings.append(f"PowerPoint COM unavailable, using Chrome HTML renderer ({exc})")
-        with tempfile.TemporaryDirectory(prefix="docmorph_pptx_") as tmpdir:
-            html_file = Path(tmpdir) / f"{input_path.stem}.html"
-            html_file.write_text(_pptx_to_html(input_path, options), encoding="utf-8")
-            html_to_pdf_chrome(html_file, output_pdf_path)
-            _slice_pdf_pages(output_pdf_path, options.page_range)
-            return output_pdf_path
+            warnings.append(f"PowerPoint COM unavailable ({exc})")
+
+        if find_libreoffice_exe():
+            try:
+                libreoffice_convert(input_path, output_pdf_path, "pdf")
+                if output_pdf_path.exists() and output_pdf_path.stat().st_size > 0:
+                    _slice_pdf_pages(output_pdf_path, options.page_range)
+                    return output_pdf_path
+            except Exception as exc:
+                warnings.append(f"LibreOffice Impress fallback failed ({exc})")
+
+        if ext in ("pptx", "ppsx", "potx", "pptm"):
+            with tempfile.TemporaryDirectory(prefix="docmorph_pptx_") as tmpdir:
+                html_file = Path(tmpdir) / f"{input_path.stem}.html"
+                html_file.write_text(_pptx_to_html(input_path, options), encoding="utf-8")
+                html_to_pdf_chrome(html_file, output_pdf_path)
+                _slice_pdf_pages(output_pdf_path, options.page_range)
+                return output_pdf_path
+        raise RuntimeError(f"Could not convert .{ext} presentation to PDF (PowerPoint or LibreOffice required).")
 
     if ext == "xlsx":
         try:

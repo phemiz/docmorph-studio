@@ -113,16 +113,20 @@ def libreoffice_convert(input_path: Path, output_path: Path, target_ext: str, ti
         shutil.move(str(produced), str(output_path))
 
 
-def _is_word_com_installed() -> bool:
+def _is_com_progid_installed(prog_id: str) -> bool:
     if os.name != "nt":
         return False
     try:
         import win32com.client  # noqa: F401
         import winreg
-        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "Word.Application"):
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, prog_id):
             return True
     except Exception:
         return False
+
+
+def _is_word_com_installed() -> bool:
+    return _is_com_progid_installed("Word.Application")
 
 
 def word_convert(input_path: Path, output_path: Path, target_ext: str) -> None:
@@ -225,13 +229,37 @@ def word_convert(input_path: Path, output_path: Path, target_ext: str) -> None:
             pythoncom.CoUninitialize()
 
 
-def ppt_to_pdf_com(input_path: Path, pdf_path: Path) -> None:
+def ppt_convert(input_path: Path, output_path: Path, target_ext: str) -> None:
+    """Convert presentation formats (.ppt, .pptx, .ppsx, .pps, .potx, .pptm, .odp) via LibreOffice or PowerPoint COM."""
+    target_ext = target_ext.lower().lstrip(".")
+    if find_libreoffice_exe():
+        try:
+            libreoffice_convert(input_path, output_path, target_ext)
+            if output_path.exists() and output_path.stat().st_size > 0:
+                return
+        except Exception:
+            pass
+
+    if not _is_com_progid_installed("PowerPoint.Application"):
+        raise RuntimeError("Neither LibreOffice nor Microsoft PowerPoint COM is available on this machine.")
+
     import pythoncom
     import win32com.client
 
-    pdf_path.parent.mkdir(parents=True, exist_ok=True)
-    if pdf_path.exists():
-        pdf_path.unlink()
+    pp_format_map = {
+        "pdf": 32,   # ppSaveAsPDF
+        "pptx": 24,  # ppSaveAsOpenXMLPresentation
+        "ppt": 1,    # ppSaveAsPresentation
+        "ppsx": 28,  # ppSaveAsOpenXMLShow
+        "potx": 26,  # ppSaveAsOpenXMLTemplate
+        "odp": 35,   # ppSaveAsOpenDocumentPresentation
+    }
+    if target_ext not in pp_format_map:
+        raise ValueError(f"Unsupported PowerPoint COM target format: {target_ext}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        output_path.unlink()
 
     with _COM_LOCK:
         pythoncom.CoInitialize()
@@ -239,9 +267,12 @@ def ppt_to_pdf_com(input_path: Path, pdf_path: Path) -> None:
         pres = None
         try:
             app = win32com.client.DispatchEx("PowerPoint.Application")
+            try:
+                app.DisplayAlerts = 1  # ppAlertsNone
+            except Exception:
+                pass
             pres = app.Presentations.Open(str(input_path.resolve()), ReadOnly=True, Untitled=False, WithWindow=False)
-            # 32 = ppSaveAsPDF
-            pres.SaveAs(str(pdf_path.resolve()), 32)
+            pres.SaveAs(str(output_path.resolve()), pp_format_map[target_ext])
         finally:
             if pres is not None:
                 try:
@@ -254,6 +285,83 @@ def ppt_to_pdf_com(input_path: Path, pdf_path: Path) -> None:
                     app.Quit()
                 except Exception:
                     pass
+                app = None
+            pythoncom.CoUninitialize()
+
+
+def ppt_to_pdf_com(input_path: Path, pdf_path: Path) -> None:
+    ppt_convert(input_path, pdf_path, "pdf")
+
+
+def coreldraw_convert(input_path: Path, output_path: Path, target_ext: str) -> None:
+    """Convert CorelDRAW files (.cdr, .cdt, .cmx) to PDF or import PDF to .cdr via CorelDRAW COM."""
+    if not _is_com_progid_installed("CorelDRAW.Application"):
+        raise RuntimeError("CorelDRAW COM is not installed on this machine.")
+
+    import pythoncom
+    import win32com.client
+
+    target_ext = target_ext.lower().lstrip(".")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        output_path.unlink()
+
+    with _COM_LOCK:
+        pythoncom.CoInitialize()
+        app = None
+        doc = None
+        launched_new = False
+        try:
+            try:
+                app = win32com.client.GetActiveObject("CorelDRAW.Application")
+            except Exception:
+                app = win32com.client.DispatchEx("CorelDRAW.Application")
+                launched_new = True
+            try:
+                app.Visible = False
+            except Exception:
+                pass
+            try:
+                app.EventsEnabled = False
+            except Exception:
+                pass
+            try:
+                app.Optimization = True
+            except Exception:
+                pass
+
+            try:
+                doc = app.OpenDocument(str(input_path.resolve()))
+            except Exception:
+                if input_path.suffix.lower() == ".pdf":
+                    doc = app.CreateDocument()
+                    doc.ActiveLayer.Import(str(input_path.resolve()))
+                else:
+                    raise
+
+            if target_ext == "pdf":
+                doc.PublishToPDF(str(output_path.resolve()))
+            elif target_ext in ("cdr", "cdt", "cmx"):
+                doc.SaveAs(str(output_path.resolve()))
+            else:
+                raise ValueError(f"Unsupported CorelDRAW COM target format: {target_ext}")
+        finally:
+            if doc is not None:
+                try:
+                    doc.Close()
+                except Exception:
+                    pass
+                doc = None
+            if app is not None:
+                try:
+                    app.Optimization = False
+                except Exception:
+                    pass
+                if launched_new:
+                    try:
+                        app.Quit()
+                    except Exception:
+                        pass
                 app = None
             pythoncom.CoUninitialize()
 
@@ -314,8 +422,11 @@ def get_engine_status() -> Dict[str, bool]:
         "pymupdf": False,
         "chrome_headless": find_chrome_exe() is not None,
         "word_com": _is_word_com_installed(),
+        "powerpoint_com": _is_com_progid_installed("PowerPoint.Application"),
+        "coreldraw_com": _is_com_progid_installed("CorelDRAW.Application"),
         "rapidocr": False,
         "pdf2docx": False,
+        "psd_tools": False,
         "libreoffice": find_libreoffice_exe() is not None,
     }
     try:
@@ -331,6 +442,12 @@ def get_engine_status() -> Dict[str, bool]:
     try:
         import rapidocr_onnxruntime  # noqa: F401
         engines["rapidocr"] = True
+    except Exception:
+        pass
+    try:
+        import psd_tools  # noqa: F401
+        import pytoshop  # noqa: F401
+        engines["psd_tools"] = True
     except Exception:
         pass
     return engines

@@ -78,7 +78,7 @@ def _extract_plain_text_for_score(path: Path) -> str:
                 for row in tbl.rows:
                     parts.extend(c.text for c in row.cells)
             return "\n".join(parts)
-        if ext == "pptx":
+        if ext in ("pptx", "ppsx", "potx", "pptm"):
             from pptx import Presentation
             prs = Presentation(str(path))
             parts = []
@@ -87,6 +87,12 @@ def _extract_plain_text_for_score(path: Path) -> str:
                     if sh.has_text_frame:
                         parts.append(sh.text_frame.text)
             return "\n".join(parts)
+        if ext in ("psd", "psb"):
+            from psd_tools import PSDImage
+            from app.converters.design_formats import _extract_psd_type_layers
+            psd = PSDImage.open(str(path))
+            items, _, _, _ = _extract_psd_type_layers(psd)
+            return "\n".join(it["text"] for it in items)
         if ext in ("html", "htm"):
             from bs4 import BeautifulSoup
             soup = BeautifulSoup(path.read_text(encoding="utf-8", errors="ignore"), "lxml")

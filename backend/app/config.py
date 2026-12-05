@@ -73,28 +73,42 @@ WINDOWS_FONTS_DIR = Path(r"C:\Windows\Fonts")
 SUPPORTED_INPUT_FORMATS = [
     "pdf", "docx", "doc", "odt", "rtf",
     "html", "htm", "md", "txt", "csv", "json", "xml", "log",
-    "pptx", "xlsx", "epub"
+    "pptx", "ppt", "ppsx", "pps", "potx", "pptm", "odp",
+    "xlsx", "epub",
+    "cdr", "cdt", "cmx",
+    "psd", "psb",
 ]
 
 PDF_OUTPUT_FORMATS = ["pdf"]
-DOC_OUTPUT_FORMATS = ["docx", "odt", "rtf", "html", "md", "txt", "pptx"]
-ALL_OUTPUT_FORMATS = ["pdf", "docx", "odt", "rtf", "html", "md", "txt", "pptx"]
+DOC_OUTPUT_FORMATS = ["docx", "odt", "rtf", "html", "md", "txt", "pptx", "ppt", "psd", "cdr"]
+ALL_OUTPUT_FORMATS = ["pdf", "docx", "odt", "rtf", "html", "md", "txt", "pptx", "ppt", "psd", "cdr"]
 
 FORMAT_MATRIX = {
-    "pdf": ["docx", "odt", "rtf", "html", "md", "txt", "pptx"],
-    "docx": ["pdf", "odt", "rtf", "html", "md", "txt"],
-    "doc": ["pdf", "docx", "odt", "rtf", "html", "md", "txt"],
-    "odt": ["pdf", "docx", "rtf", "html", "md", "txt"],
-    "rtf": ["pdf", "docx", "odt", "html", "md", "txt"],
-    "html": ["pdf", "docx", "odt", "rtf", "md", "txt"],
-    "htm": ["pdf", "docx", "odt", "rtf", "md", "txt"],
-    "md": ["pdf", "docx", "odt", "rtf", "html", "txt"],
-    "txt": ["pdf", "docx", "odt", "rtf", "html", "md"],
-    "csv": ["pdf", "docx", "html", "txt", "md"],
+    "pdf": ["docx", "odt", "rtf", "html", "md", "txt", "pptx", "ppt", "psd", "cdr"],
+    "docx": ["pdf", "odt", "rtf", "html", "md", "txt", "pptx", "psd", "cdr"],
+    "doc": ["pdf", "docx", "odt", "rtf", "html", "md", "txt", "pptx", "psd", "cdr"],
+    "odt": ["pdf", "docx", "rtf", "html", "md", "txt", "pptx", "psd", "cdr"],
+    "rtf": ["pdf", "docx", "odt", "html", "md", "txt", "pptx", "psd", "cdr"],
+    "html": ["pdf", "docx", "odt", "rtf", "md", "txt", "pptx", "psd", "cdr"],
+    "htm": ["pdf", "docx", "odt", "rtf", "md", "txt", "pptx", "psd", "cdr"],
+    "md": ["pdf", "docx", "odt", "rtf", "html", "txt", "pptx", "psd"],
+    "txt": ["pdf", "docx", "odt", "rtf", "html", "md", "pptx", "psd"],
+    "csv": ["pdf", "docx", "html", "txt", "md", "pptx"],
     "json": ["pdf", "html", "txt", "md", "docx"],
     "xml": ["pdf", "html", "txt", "md", "docx"],
     "log": ["pdf", "html", "txt", "md", "docx"],
-    "pptx": ["pdf", "docx", "html", "txt"],
-    "xlsx": ["pdf", "html", "txt", "md", "docx"],
+    "pptx": ["pdf", "docx", "html", "odt", "rtf", "md", "txt", "ppt", "psd", "cdr"],
+    "ppt": ["pdf", "pptx", "docx", "html", "odt", "rtf", "md", "txt", "psd", "cdr"],
+    "ppsx": ["pdf", "pptx", "ppt", "docx", "html", "odt", "rtf", "md", "txt", "psd"],
+    "pps": ["pdf", "pptx", "ppt", "docx", "html", "odt", "rtf", "md", "txt", "psd"],
+    "potx": ["pdf", "pptx", "ppt", "docx", "html", "odt", "rtf", "md", "txt", "psd"],
+    "pptm": ["pdf", "pptx", "ppt", "docx", "html", "odt", "rtf", "md", "txt", "psd"],
+    "odp": ["pdf", "pptx", "ppt", "docx", "html", "odt", "rtf", "md", "txt", "psd"],
+    "xlsx": ["pdf", "html", "txt", "md", "docx", "pptx"],
     "epub": ["pdf", "docx", "html", "md", "txt"],
+    "cdr": ["pdf", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "ppt", "psd"],
+    "cdt": ["pdf", "cdr", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "psd"],
+    "cmx": ["pdf", "cdr", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "psd"],
+    "psd": ["pdf", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "cdr"],
+    "psb": ["pdf", "psd", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "cdr"],
 }

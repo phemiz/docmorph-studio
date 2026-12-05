@@ -17,5 +17,7 @@ openpyxl
 ebooklib
 pywin32
 rapidocr-onnxruntime
+psd-tools
+pytoshop
 pytest
 httpx

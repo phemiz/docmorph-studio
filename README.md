@@ -3,7 +3,7 @@
 High-fidelity bidirectional document conversion & visual fidelity inspection desktop studio (**Any Document ↔ PDF**), built with **FastAPI + PyMuPDF + RapidOCR + React + PyWebView**.
 
 ## Features
-- **Bidirectional Conversion:** Convert `.docx`, `.doc`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.csv`, `.json`, `.xml`, `.log`, `.pptx`, `.xlsx`, and `.epub` ↔ `.pdf`, `.docx`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.pptx`.
+- **Bidirectional Conversion:** Convert `.docx`, `.doc`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.csv`, `.json`, `.xml`, `.log`, `.pptx`, `.ppt`, `.ppsx`, `.pps`, `.potx`, `.pptm`, `.odp`, `.xlsx`, `.epub`, `.cdr`, `.cdt`, `.cmx`, `.psd`, and `.psb` ↔ `.pdf`, `.docx`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.pptx`, `.ppt`, `.psd`, `.cdr`.
 - **High-Fidelity Style & Background Preservation:** Extracts and preserves font families (with Windows font detection & overrides), fractional font sizes (`pt`), bold/italic/underline/strikethrough, text colors, highlights, table cell shading, and full-page backgrounds.
 - **3 Conversion Profiles:** `Exact Replica`, `Editable Flow`, and `OCR Scan` (RapidOCR with font-size & color sampling for scanned PDFs).
 - **Studio Inspector & Split Previewer:** Side-by-side synchronized preview, Overlay Compare slider, Visual Fidelity Score (`%`), Batch Queue (`.zip` export), and persistent History.

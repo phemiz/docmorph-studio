@@ -498,3 +498,87 @@ def test_multipage_dense_pdf_pagination_and_heading_separation(tmp_path: Path):
             assert len(rdoc) == 2, f"{mode} expanded to {len(rdoc)} pages"
         finally:
             rdoc.close()
+
+
+def test_photoshop_psd_bidirectional_and_inspector(tmp_path: Path):
+    """Test .psd inspection, .psd -> .pdf, and .pdf -> layered .psd."""
+    import numpy as np
+    import psd_tools
+    import pytoshop
+    from pytoshop.user import nested_layers
+
+    # 1. Create a valid .psd file with pytoshop
+    src_psd = tmp_path / "design.psd"
+    arr = np.full((240, 360, 4), [59, 91, 219, 255], dtype=np.uint8)
+    layer = nested_layers.Image(
+        name="Cobalt Backdrop",
+        color_mode=pytoshop.enums.ColorMode.rgb,
+        channels={0: arr[:, :, 0], 1: arr[:, :, 1], 2: arr[:, :, 2], -1: arr[:, :, 3]},
+    )
+    psd = nested_layers.nested_layers_to_psd(
+        [layer],
+        color_mode=pytoshop.enums.ColorMode.rgb,
+        size=(360, 240),
+        compression=pytoshop.enums.Compression.raw,
+    )
+    with open(src_psd, "wb") as fh:
+        psd.write(fh)
+
+    # 2. Inspect .psd
+    insp = inspect_document(src_psd, "test_psd_01", "design.psd")
+    assert insp.ext == "psd"
+    assert insp.page_count == 1
+    assert insp.fingerprint.has_page_background is True
+    assert insp.fingerprint.page_background_color is not None
+    assert "pdf" in insp.recommended_targets
+
+    # 3. Convert .psd -> .pdf
+    out_pdf = tmp_path / "design.pdf"
+    convert_to_pdf(src_psd, out_pdf, ConversionOptions(preserve_background=True, auto_ocr=False))
+    assert out_pdf.exists() and out_pdf.stat().st_size > 0
+
+    # 4. Convert .pdf -> .psd (layered)
+    out_psd = tmp_path / "rebuilt.psd"
+    convert_pdf_to_doc(out_pdf, out_psd, "psd", mode="exact", options=ConversionOptions(preserve_background=True, dpi=150))
+    assert out_psd.exists() and out_psd.stat().st_size > 0
+    loaded = psd_tools.PSDImage.open(str(out_psd))
+    assert loaded.width > 0 and loaded.height > 0 and len(loaded) >= 1
+
+
+def test_coreldraw_cdr_fallback_and_powerpoint_formats(tmp_path: Path):
+    """Test .cdr X4+ container fallback -> PDF and .pptx/.ppsx -> PDF / .pptx."""
+    import io
+    import zipfile
+    from PIL import Image
+    from pptx import Presentation
+
+    # 1. Create a CorelDRAW X4+ ZIP-structured .cdr container with embedded preview PNG
+    src_cdr = tmp_path / "poster.cdr"
+    img = Image.new("RGB", (600, 400), (237, 242, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    with zipfile.ZipFile(src_cdr, "w") as zf:
+        zf.writestr("META-INF/manifest.xml", "<manifest/>")
+        zf.writestr("previews/thumbnail.png", buf.getvalue())
+
+    out_cdr_pdf = tmp_path / "poster.pdf"
+    convert_to_pdf(src_cdr, out_cdr_pdf, ConversionOptions(preserve_background=True))
+    assert out_cdr_pdf.exists() and out_cdr_pdf.stat().st_size > 0
+
+    # 2. PowerPoint .pptx & .ppsx -> PDF and PDF -> .pptx
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[1])
+    slide.shapes.title.text = "Quarterly Slide Deck"
+    slide.placeholders[1].text = "Key Metrics & Formatting"
+    src_ppsx = tmp_path / "deck.ppsx"
+    prs.save(str(src_ppsx))
+
+    out_ppsx_pdf = tmp_path / "deck.pdf"
+    convert_to_pdf(src_ppsx, out_ppsx_pdf, ConversionOptions(preserve_background=True))
+    assert out_ppsx_pdf.exists() and out_ppsx_pdf.stat().st_size > 0
+
+    out_pptx = tmp_path / "deck_rebuilt.pptx"
+    convert_pdf_to_doc(out_ppsx_pdf, out_pptx, "pptx", mode="flow")
+    assert out_pptx.exists() and out_pptx.stat().st_size > 0
+    prs2 = Presentation(str(out_pptx))
+    assert len(prs2.slides) >= 1

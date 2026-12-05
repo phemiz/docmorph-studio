@@ -1,0 +1,502 @@
+from __future__ import annotations
+
+import io
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Any, Counter as CounterType, Dict, List, Optional, Set, Tuple
+from collections import Counter
+
+import fitz
+import numpy as np
+from PIL import Image
+
+from app.config import PREVIEWS_DIR, TEMP_DIR
+from app.models import ConversionOptions, DocumentFingerprint, FontFingerprint
+from app.utils.fonts import (
+    is_font_installed,
+    is_near_white,
+    normalize_font_family,
+    rgb_tuple_to_hex,
+    suggest_fallback_font,
+)
+from app.utils.office import (
+    _is_com_progid_installed,
+    coreldraw_convert,
+    find_libreoffice_exe,
+    libreoffice_convert,
+)
+
+
+def _psd_color_to_hex(fill_color: Any) -> Optional[str]:
+    try:
+        vals = fill_color.get("Values") if hasattr(fill_color, "get") else None
+        if not vals and hasattr(fill_color, "values"):
+            vals = fill_color.values
+        if vals and len(vals) >= 4:
+            # Photoshop TypeLayer FillColor values are usually [A, R, G, B] in 0..1
+            r = int(round(max(0.0, min(1.0, float(vals[1]))) * 255))
+            g = int(round(max(0.0, min(1.0, float(vals[2]))) * 255))
+            b = int(round(max(0.0, min(1.0, float(vals[3]))) * 255))
+            return rgb_tuple_to_hex((r, g, b))
+    except Exception:
+        pass
+    return None
+
+
+def _extract_psd_type_layers(psd) -> Tuple[List[Dict[str, Any]], Counter, Counter, Dict[str, Dict[str, Any]]]:
+    """Walk PSD layers recursively to extract TypeLayer text, font families, sizes, and colors."""
+    text_items: List[Dict[str, Any]] = []
+    text_colors: Counter = Counter()
+    bg_colors: Counter = Counter()
+    font_map: Dict[str, Dict[str, Any]] = {}
+
+    def walk(layers):
+        for layer in layers:
+            if not getattr(layer, "visible", True):
+                continue
+            if hasattr(layer, "is_group") and layer.is_group():
+                walk(layer)
+                continue
+
+            kind = getattr(layer, "kind", "")
+            # Check solid color fill layers for background/accent colors
+            if kind == "solidcolor":
+                try:
+                    sc = getattr(layer, "data", None)
+                    if sc and hasattr(sc, "value"):
+                        r = int(round(float(sc.value.get(b"Rd  ", 255))))
+                        g = int(round(float(sc.value.get(b"Grn ", 255))))
+                        b = int(round(float(sc.value.get(b"Bl  ", 255))))
+                        hx = rgb_tuple_to_hex((r, g, b))
+                        if not is_near_white(hx, threshold=250):
+                            bg_colors[hx] += 1
+                except Exception:
+                    pass
+
+            if kind == "type":
+                raw_text = (getattr(layer, "text", "") or "").replace("\r", "\n").strip()
+                if not raw_text:
+                    continue
+
+                bbox = getattr(layer, "bbox", (0, 0, psd.width, psd.height))
+                x0, y0, x1, y1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+
+                # Parse engine_dict / resource_dict for font family, size, color
+                fonts_in_layer: List[str] = []
+                font_size_pt = 14.0
+                color_hex = "#0F172A"
+                styles: Set[str] = set()
+
+                try:
+                    res = getattr(layer, "resource_dict", None) or {}
+                    font_set = res.get("FontSet", []) if hasattr(res, "get") else []
+                    for fitem in font_set:
+                        fname = str(fitem.get("Name", "") if hasattr(fitem, "get") else fitem)
+                        if fname:
+                            fonts_in_layer.append(fname)
+                except Exception:
+                    pass
+
+                try:
+                    eng = getattr(layer, "engine_dict", None) or {}
+                    style_runs = eng.get("StyleRun", {}).get("RunArray", []) if hasattr(eng, "get") else []
+                    if style_runs:
+                        sdata = style_runs[0].get("StyleSheet", {}).get("StyleSheetData", {})
+                        if "FontSize" in sdata:
+                            font_size_pt = round(float(sdata["FontSize"]), 2)
+                        if "FillColor" in sdata:
+                            c_hx = _psd_color_to_hex(sdata["FillColor"])
+                            if c_hx:
+                                color_hex = c_hx
+                        if sdata.get("FauxBold"):
+                            styles.add("bold")
+                        if sdata.get("FauxItalic"):
+                            styles.add("italic")
+                        if sdata.get("Underline"):
+                            styles.add("underline")
+                        if sdata.get("Strikethrough"):
+                            styles.add("strikethrough")
+                        font_idx = int(sdata.get("Font", 0))
+                        if 0 <= font_idx < len(fonts_in_layer):
+                            raw_font = fonts_in_layer[font_idx]
+                        elif fonts_in_layer:
+                            raw_font = fonts_in_layer[0]
+                        else:
+                            raw_font = "Arial"
+                    else:
+                        raw_font = fonts_in_layer[0] if fonts_in_layer else "Arial"
+                except Exception:
+                    raw_font = fonts_in_layer[0] if fonts_in_layer else "Arial"
+
+                # Factor in PSD layer transform scale if present
+                try:
+                    tr = getattr(layer, "transform", None)
+                    if tr and len(tr) >= 4:
+                        scale_y = abs(float(tr[3]))
+                        if 0.05 < scale_y < 50.0 and abs(scale_y - 1.0) > 0.02:
+                            font_size_pt = round(font_size_pt * scale_y, 2)
+                except Exception:
+                    pass
+
+                fam, nstyles = normalize_font_family(raw_font)
+                styles.update(nstyles)
+                if fam not in font_map:
+                    installed, _ = is_font_installed(fam)
+                    font_map[fam] = {
+                        "name": fam,
+                        "raw_names": set(),
+                        "installed": installed,
+                        "suggested_fallback": suggest_fallback_font(fam),
+                        "styles": set(),
+                        "sizes_pt": set(),
+                    }
+                font_map[fam]["raw_names"].add(raw_font)
+                font_map[fam]["styles"].update(styles)
+                font_map[fam]["sizes_pt"].add(font_size_pt)
+                text_colors[color_hex] += 1
+
+                text_items.append({
+                    "text": raw_text,
+                    "x0": x0,
+                    "y0": y0,
+                    "x1": x1,
+                    "y1": y1,
+                    "font": fam,
+                    "size_pt": font_size_pt,
+                    "color": color_hex,
+                    "bold": "bold" in styles,
+                    "italic": "italic" in styles,
+                })
+
+    walk(psd)
+    return text_items, text_colors, bg_colors, font_map
+
+
+def _sample_image_edge_bg(img: Image.Image) -> Optional[str]:
+    if img.width < 10 or img.height < 10:
+        return None
+    arr = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    m = min(6, img.width // 10, img.height // 10)
+    edges = np.vstack([arr[m, ::4], arr[-m - 1, ::4], arr[::4, m], arr[::4, -m - 1]])
+    quant = (edges // 4) * 4
+    vals, counts = np.unique(quant.reshape(-1, 3), axis=0, return_counts=True)
+    idx = int(np.argmax(counts))
+    if counts[idx] / len(edges) < 0.55:
+        return None
+    dom = vals[idx]
+    mask = np.all(np.abs(edges.astype(int) - dom.astype(int)) <= 8, axis=1)
+    exact = np.median(edges[mask], axis=0).astype(int)
+    hx = rgb_tuple_to_hex((int(exact[0]), int(exact[1]), int(exact[2])))
+    return None if is_near_white(hx, threshold=248) else hx
+
+
+def inspect_psd(psd_path: Path, file_id: str) -> Tuple[int, bool, DocumentFingerprint, List[str]]:
+    from psd_tools import PSDImage
+
+    psd = PSDImage.open(str(psd_path))
+    comp = psd.composite()
+    if comp is None:
+        comp = Image.new("RGBA", (max(1, psd.width), max(1, psd.height)), (255, 255, 255, 255))
+    rgb_img = comp.convert("RGB")
+
+    out_dir = PREVIEWS_DIR / file_id / "original"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("page_*.png"):
+        old.unlink()
+
+    preview_img = rgb_img.copy()
+    if max(preview_img.size) > 1800:
+        preview_img.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
+    preview_img.save(str(out_dir / "page_1.png"))
+    previews = [f"/api/files/{file_id}/preview/original/1"]
+
+    text_items, text_colors, bg_colors, font_map = _extract_psd_type_layers(psd)
+    edge_bg = _sample_image_edge_bg(rgb_img)
+    if edge_bg:
+        bg_colors[edge_bg] += 1
+
+    if not font_map:
+        installed, _ = is_font_installed("Arial")
+        font_map["Arial"] = {
+            "name": "Arial",
+            "raw_names": {"Photoshop Composite"},
+            "installed": installed,
+            "suggested_fallback": "Arial",
+            "styles": set(),
+            "sizes_pt": {12.0},
+        }
+
+    fonts_list = [
+        FontFingerprint(
+            name=v["name"],
+            raw_names=sorted(v["raw_names"]),
+            installed=v["installed"],
+            suggested_fallback=v["suggested_fallback"],
+            styles=sorted(v["styles"]),
+            sizes_pt=sorted(v["sizes_pt"]),
+        )
+        for v in sorted(font_map.values(), key=lambda x: x["name"].lower())
+    ]
+
+    fp = DocumentFingerprint(
+        fonts=fonts_list,
+        text_colors=[c for c, _ in text_colors.most_common(16)] or ["#0F172A"],
+        background_colors=[c for c, _ in bg_colors.most_common(16)],
+        has_page_background=edge_bg is not None or len(bg_colors) > 0,
+        page_background_color=edge_bg or (bg_colors.most_common(1)[0][0] if bg_colors else None),
+        has_images=True,
+        has_tables=False,
+    )
+    is_scanned = len(text_items) == 0
+    return 1, is_scanned, fp, previews
+
+
+def psd_to_pdf(
+    psd_path: Path,
+    pdf_path: Path,
+    options: Optional[ConversionOptions] = None,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    from psd_tools import PSDImage
+
+    options = options or ConversionOptions()
+    warnings = warnings if warnings is not None else []
+
+    psd = PSDImage.open(str(psd_path))
+    comp = psd.composite()
+    if comp is None:
+        comp = Image.new("RGBA", (max(1, psd.width), max(1, psd.height)), (255, 255, 255, 255))
+
+    # Flatten onto white if transparent and preserve_background is False, else preserve RGB composite
+    if comp.mode == "RGBA":
+        bg = Image.new("RGB", comp.size, (255, 255, 255))
+        bg.paste(comp, mask=comp.split()[3])
+        rgb_img = bg
+    else:
+        rgb_img = comp.convert("RGB")
+
+    text_items, _, _, _ = _extract_psd_type_layers(psd)
+
+    # Map PSD pixels to PDF points (cap largest dimension around 842pt for standard printability)
+    px_w, px_h = max(1, rgb_img.width), max(1, rgb_img.height)
+    scale = min(1.0, 842.0 / max(px_w, px_h))
+    # Keep at least ~595pt width if image was tiny
+    if max(px_w, px_h) < 400:
+        scale = 595.0 / max(px_w, px_h)
+    page_w = px_w * scale
+    page_h = px_h * scale
+
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = fitz.open()
+    try:
+        page = doc.new_page(width=page_w, height=page_h)
+        buf = io.BytesIO()
+        rgb_img.save(buf, format="PNG")
+        page.insert_image(page.rect, stream=buf.getvalue())
+
+        # Embed searchable/selectable invisible text from PSD TypeLayers
+        if text_items:
+            for item in text_items:
+                tx = item["x0"] * scale
+                ty = min(page_h - 4.0, (item["y0"] + item["size_pt"] * 0.85) * scale)
+                fs = max(4.0, item["size_pt"] * scale)
+                try:
+                    page.insert_text(
+                        fitz.Point(tx, ty),
+                        item["text"],
+                        fontname="helv",
+                        fontsize=fs,
+                        render_mode=3,  # invisible selectable overlay
+                    )
+                except Exception:
+                    pass
+        elif options.auto_ocr:
+            try:
+                from rapidocr_onnxruntime import RapidOCR
+                ocr = RapidOCR()
+                res, _ = ocr(np.asarray(rgb_img))
+                if res:
+                    for item in res:
+                        box, txt, _ = item
+                        if not txt:
+                            continue
+                        xs = [float(pt[0]) * scale for pt in box]
+                        ys = [float(pt[1]) * scale for pt in box]
+                        bh = max(6.0, max(ys) - min(ys))
+                        page.insert_text(
+                            fitz.Point(min(xs), max(ys) - bh * 0.15),
+                            str(txt),
+                            fontname="helv",
+                            fontsize=max(5.0, bh * 0.85),
+                            render_mode=3,
+                        )
+            except Exception as exc:
+                warnings.append(f"PSD OCR text layer skipped: {exc}")
+
+        doc.save(str(pdf_path), deflate=True)
+    finally:
+        doc.close()
+    return pdf_path
+
+
+def pdf_to_psd(
+    pdf_path: Path,
+    psd_path: Path,
+    options: Optional[ConversionOptions] = None,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    import pytoshop
+    from pytoshop.user import nested_layers
+
+    options = options or ConversionOptions()
+    warnings = warnings if warnings is not None else []
+    render_dpi = max(96, min(200, int(options.dpi or 150)))
+
+    doc = fitz.open(str(pdf_path))
+    layers = []
+    max_w, max_h = 1, 1
+    page_images: List[Tuple[str, Image.Image]] = []
+    try:
+        for idx, page in enumerate(doc):
+            if idx >= 15:
+                warnings.append("PSD layer export capped at first 15 pages for file size.")
+                break
+            pix = page.get_pixmap(dpi=render_dpi, alpha=True)
+            img = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+            if not options.preserve_background:
+                white = Image.new("RGBA", img.size, (255, 255, 255, 255))
+                white.paste(img, mask=img.split()[3])
+                img = white
+            max_w = max(max_w, img.width)
+            max_h = max(max_h, img.height)
+            page_images.append((f"Page {idx + 1}", img))
+    finally:
+        doc.close()
+
+    if not page_images:
+        raise RuntimeError("No pages available to export to PSD.")
+
+    for name, img in reversed(page_images):
+        canvas = Image.new("RGBA", (max_w, max_h), (255, 255, 255, 0))
+        canvas.paste(img, (0, 0))
+        arr = np.asarray(canvas, dtype=np.uint8)
+        layer = nested_layers.Image(
+            name=name,
+            color_mode=pytoshop.enums.ColorMode.rgb,
+            channels={
+                0: arr[:, :, 0],
+                1: arr[:, :, 1],
+                2: arr[:, :, 2],
+                -1: arr[:, :, 3],
+            },
+        )
+        layers.append(layer)
+
+    psd = nested_layers.nested_layers_to_psd(
+        layers,
+        color_mode=pytoshop.enums.ColorMode.rgb,
+        size=(max_w, max_h),
+        compression=pytoshop.enums.Compression.raw,
+    )
+    psd_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(psd_path, "wb") as fh:
+        psd.write(fh)
+    return psd_path
+
+
+def _cdr_zip_thumbnail_to_pdf(cdr_path: Path, pdf_path: Path) -> bool:
+    """Fallback for CorelDRAW X4+ ZIP-packaged .cdr/.cdt files when CorelDRAW & LibreOffice are absent."""
+    if not zipfile.is_zipfile(cdr_path):
+        return False
+    with zipfile.ZipFile(cdr_path, "r") as zf:
+        candidates = [
+            n for n in zf.namelist()
+            if n.lower().endswith((".png", ".jpg", ".jpeg", ".bmp"))
+            and ("preview" in n.lower() or "thumbnail" in n.lower())
+        ]
+        if not candidates:
+            return False
+        # Pick largest preview image
+        best = max(candidates, key=lambda n: zf.getinfo(n).file_size)
+        raw = zf.read(best)
+        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        doc = fitz.open()
+        try:
+            page = doc.new_page(width=max(595.0, float(img.width)), height=max(420.0, float(img.height)))
+            page.insert_image(page.rect, stream=buf.getvalue())
+            pdf_path.parent.mkdir(parents=True, exist_ok=True)
+            doc.save(str(pdf_path), deflate=True)
+        finally:
+            doc.close()
+        return pdf_path.exists() and pdf_path.stat().st_size > 0
+
+
+def _is_real_coreldraw_binary(cdr_path: Path) -> bool:
+    """Return True if cdr_path looks like a real RIFF CDR or X4+ ZIP containing content/riffData.cdr."""
+    try:
+        if zipfile.is_zipfile(cdr_path):
+            with zipfile.ZipFile(cdr_path, "r") as zf:
+                names = {n.lower() for n in zf.namelist()}
+                return any("riffdata.cdr" in n or n.endswith(".cdr") or n.endswith(".cmx") for n in names)
+        with open(cdr_path, "rb") as fh:
+            hdr = fh.read(12)
+        return hdr[:4] == b"RIFF"
+    except Exception:
+        return False
+
+
+def cdr_to_pdf(
+    cdr_path: Path,
+    pdf_path: Path,
+    options: Optional[ConversionOptions] = None,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    warnings = warnings if warnings is not None else []
+    ext = cdr_path.suffix.lower().lstrip(".")
+    errors: List[str] = []
+
+    # 1. Try silent headless LibreOffice libcdr first (never pops up splash/modal dialogs)
+    if find_libreoffice_exe():
+        try:
+            libreoffice_convert(cdr_path, pdf_path, "pdf")
+            if pdf_path.exists() and pdf_path.stat().st_size > 0:
+                return pdf_path
+        except Exception as exc:
+            errors.append(f"LibreOffice libcdr: {exc}")
+
+    # 2. Try CorelDRAW COM for modern CDRs (only if it has actual CDR/RIFF binary data)
+    if _is_real_coreldraw_binary(cdr_path) and _is_com_progid_installed("CorelDRAW.Application"):
+        try:
+            coreldraw_convert(cdr_path, pdf_path, "pdf")
+            if pdf_path.exists() and pdf_path.stat().st_size > 0:
+                return pdf_path
+        except Exception as exc:
+            errors.append(f"CorelDRAW COM: {exc}")
+
+    # 3. Embedded preview PNG fallback for X4+ ZIP-packaged .cdr/.cdt containers
+    if _cdr_zip_thumbnail_to_pdf(cdr_path, pdf_path):
+        warnings.append(
+            f"Converted .{ext} using embedded preview fallback; install CorelDRAW or LibreOffice for full vector fidelity."
+        )
+        return pdf_path
+
+    detail = "; ".join(errors) if errors else "No CorelDRAW or LibreOffice engine found."
+    raise RuntimeError(f"Could not convert .{ext} file to PDF ({detail}).")
+
+
+def pdf_to_cdr(
+    pdf_path: Path,
+    cdr_path: Path,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    warnings = warnings if warnings is not None else []
+    if _is_com_progid_installed("CorelDRAW.Application"):
+        coreldraw_convert(pdf_path, cdr_path, "cdr")
+        if cdr_path.exists() and cdr_path.stat().st_size > 0:
+            return cdr_path
+    raise RuntimeError(
+        "Exporting native .CDR requires CorelDRAW installed on Windows (CorelDRAW.Application COM)."
+    )
