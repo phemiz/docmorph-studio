@@ -357,6 +357,24 @@ export function SingleDocumentWorkspace({
                     )
                   })}
                 </div>
+
+                {targetFormat === 'cdr' && (
+                  <div className="rounded-lg border border-dm-warning/40 bg-dm-warning/10 px-3 py-2 text-[11px] text-dm-text flex items-center justify-between gap-3">
+                    <span>
+                      Native <span className="font-mono-metric font-semibold">.CDR</span> export requires CorelDRAW open &amp; COM-enabled on Windows. For instant CorelDRAW-editable vectors on any PC, use{' '}
+                      <span className="font-mono-metric font-semibold">.SVG</span>.
+                    </span>
+                    {allowedTargets.includes('svg') && (
+                      <button
+                        type="button"
+                        onClick={() => onTargetFormatChange('svg')}
+                        className="shrink-0 px-2.5 py-1 rounded-md bg-dm-accent text-white font-medium hover:opacity-90 transition-opacity cursor-pointer"
+                      >
+                        Switch to SVG
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Fidelity Profile Selector */}

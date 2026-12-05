@@ -355,22 +355,48 @@ def coreldraw_convert(input_path: Path, output_path: Path, target_ext: str) -> N
                     app = None
 
             if app is None:
-                try:
-                    app = win32com.client.DispatchEx("CorelDRAW.Application")
-                    launched_new = True
-                except Exception as exc:
-                    # Clean up any hung CorelDRW.exe /Automation -Embedding process spawned by COM failure
+                # Run DispatchEx on a short 15s bounded thread so CorelDRAW never hangs for 120s
+                dispatch_box: Dict[str, object] = {}
+
+                def _try_dispatch():
+                    import pythoncom as _pc
+                    import win32com.client as _w32
+                    _pc.CoInitialize()
+                    try:
+                        obj = _w32.DispatchEx("CorelDRAW.Application")
+                        # Marshal interface pointer across apartment threads
+                        dispatch_box["stream"] = _pc.CoMarshalInterThreadInterfaceInStream(_pc.IID_IDispatch, obj._oleobj_)
+                    except Exception as exc:
+                        dispatch_box["error"] = exc
+                    finally:
+                        _pc.CoUninitialize()
+
+                t = threading.Thread(target=_try_dispatch, daemon=True)
+                t.start()
+                t.join(timeout=15.0)
+                if t.is_alive() or "error" in dispatch_box or "stream" not in dispatch_box:
                     new_pids = _list_corel_pids() - pre_pids
                     if new_pids:
                         _kill_pids(new_pids)
+                    exc = dispatch_box.get("error")
+                    if t.is_alive():
+                        raise RuntimeError(
+                            "CorelDRAW COM timed out starting in the background (15s). "
+                            "Your CorelDRAW installation may be waiting on its welcome/sign-in screen or have COM automation disabled. "
+                            "Tip: Open CorelDRAW into a workspace first and retry, or export to SVG (Vector) which CorelDRAW opens directly with editable vectors, fonts, and colors."
+                        )
                     err_str = str(exc)
                     if "-2146959355" in err_str or "Server execution failed" in err_str:
                         raise RuntimeError(
                             "CorelDRAW COM could not start automatically (-2146959355: Server execution failed). "
                             "Your CorelDRAW installation may be waiting on sign-in/welcome screen or have VBA/COM automation disabled. "
                             "Tip: Open CorelDRAW first and retry, or export to SVG (Vector) which CorelDRAW opens with editable vectors, fonts, and colors."
-                        ) from exc
-                    raise RuntimeError(f"CorelDRAW COM launch failed: {exc}") from exc
+                        ) from exc  # type: ignore[arg-type]
+                    raise RuntimeError(f"CorelDRAW COM launch failed: {exc}")
+
+                unk = pythoncom.CoGetInterfaceAndReleaseStream(dispatch_box["stream"], pythoncom.IID_IDispatch)  # type: ignore[arg-type]
+                app = win32com.client.Dispatch(unk)
+                launched_new = True
 
             try:
                 app.Visible = False

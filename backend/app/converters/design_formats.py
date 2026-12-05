@@ -559,11 +559,25 @@ def svg_to_pdf(
     options: Optional[ConversionOptions] = None,
     warnings: Optional[List[str]] = None,
 ) -> Path:
-    """Render SVG vector graphics to crisp PDF via headless Chrome/Edge."""
+    """Render SVG vector graphics to crisp PDF via PyMuPDF (~40ms), falling back to headless Chrome/Edge."""
     import html as html_lib
     from app.utils.office import html_to_pdf_chrome
 
     options = options or ConversionOptions()
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        svg_doc = fitz.open(str(svg_path))
+        try:
+            pdf_bytes = svg_doc.convert_to_pdf()
+            if pdf_bytes:
+                pdf_path.write_bytes(pdf_bytes)
+                if pdf_path.exists() and pdf_path.stat().st_size > 0:
+                    return pdf_path
+        finally:
+            svg_doc.close()
+    except Exception:
+        pass
+
     svg_raw = svg_path.read_text(encoding="utf-8", errors="ignore")
     bg = "#FFFFFF"
     html_doc = f"""<!DOCTYPE html>

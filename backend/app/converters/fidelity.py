@@ -29,7 +29,7 @@ def render_converted_previews(
     ext = converted_path.suffix.lower().lstrip(".")
     urls: List[str] = []
 
-    if ext == "pdf":
+    if ext in ("pdf", "svg"):
         urls = render_pdf_previews(converted_path, preview_id, kind="converted", dpi=dpi)
     else:
         with tempfile.TemporaryDirectory(prefix="docmorph_prev_") as tmpdir:
@@ -64,7 +64,7 @@ def render_converted_previews(
 def _extract_plain_text_for_score(path: Path) -> str:
     ext = path.suffix.lower().lstrip(".")
     try:
-        if ext == "pdf":
+        if ext in ("pdf", "svg"):
             doc = fitz.open(str(path))
             try:
                 return "\n".join(p.get_text("text") for p in doc)
@@ -93,7 +93,7 @@ def _extract_plain_text_for_score(path: Path) -> str:
             psd = PSDImage.open(str(path))
             items, _, _, _ = _extract_psd_type_layers(psd)
             return "\n".join(it["text"] for it in items)
-        if ext in ("html", "htm", "svg"):
+        if ext in ("html", "htm"):
             from bs4 import BeautifulSoup
             soup = BeautifulSoup(path.read_text(encoding="utf-8", errors="ignore"), "lxml")
             return soup.get_text(" ", strip=True)
