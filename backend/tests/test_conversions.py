@@ -582,3 +582,12 @@ def test_coreldraw_cdr_fallback_and_powerpoint_formats(tmp_path: Path):
     assert out_pptx.exists() and out_pptx.stat().st_size > 0
     prs2 = Presentation(str(out_pptx))
     assert len(prs2.slides) >= 1
+
+    # 3. PDF -> editable SVG (CorelDRAW/Illustrator vector) and SVG -> PDF
+    out_svg = tmp_path / "deck.svg"
+    convert_pdf_to_doc(out_ppsx_pdf, out_svg, "svg", mode="exact")
+    assert out_svg.exists() and "<svg" in out_svg.read_text(encoding="utf-8")
+
+    out_svg_pdf = tmp_path / "from_svg.pdf"
+    convert_to_pdf(out_svg, out_svg_pdf, ConversionOptions(preserve_background=True))
+    assert out_svg_pdf.exists() and out_svg_pdf.stat().st_size > 0

@@ -385,7 +385,9 @@ def _inspect_docx_direct(docx_path: Path) -> DocumentFingerprint:
 def inspect_document(file_path: Path, file_id: str, original_filename: str) -> InspectResponse:
     ext = file_path.suffix.lower().lstrip(".")
     size_bytes = file_path.stat().st_size
-    recommended = FORMAT_MATRIX.get(ext, ["pdf", "docx", "html", "txt"])
+    raw_targets = FORMAT_MATRIX.get(ext, ["pdf", "docx", "html", "txt"])
+    # Exclude proprietary COM-only .cdr from 'Best' badge recommendations so zero-dependency targets lead
+    recommended = [t for t in raw_targets if t != "cdr"] or raw_targets
 
     if ext == "pdf":
         page_count, is_scanned, fp, previews = inspect_pdf_fingerprint(file_path, file_id, generate_previews=True)

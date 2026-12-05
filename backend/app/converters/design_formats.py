@@ -498,5 +498,89 @@ def pdf_to_cdr(
         if cdr_path.exists() and cdr_path.stat().st_size > 0:
             return cdr_path
     raise RuntimeError(
-        "Exporting native .CDR requires CorelDRAW installed on Windows (CorelDRAW.Application COM)."
+        "Exporting native .CDR requires an active CorelDRAW installation on Windows. "
+        "Tip: Export to .SVG (Vector) instead—CorelDRAW opens SVG files directly with editable vector paths, fonts, and colors."
     )
+
+
+def pdf_to_svg(
+    pdf_path: Path,
+    svg_path: Path,
+    options: Optional[ConversionOptions] = None,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    """Export PDF pages as CorelDRAW/Illustrator-compatible editable vector SVG."""
+    import re
+    from app.utils.fonts import parse_page_range
+
+    options = options or ConversionOptions()
+    warnings = warnings if warnings is not None else []
+
+    doc = fitz.open(str(pdf_path))
+    try:
+        indices = parse_page_range(options.page_range, len(doc))
+        page_svgs: List[Tuple[float, float, str]] = []
+        for idx in indices:
+            page = doc[idx]
+            svg_text = page.get_svg_image(text_as_path=False)
+            page_svgs.append((float(page.rect.width), float(page.rect.height), svg_text))
+    finally:
+        doc.close()
+
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    if len(page_svgs) == 1:
+        svg_path.write_text(page_svgs[0][2], encoding="utf-8")
+        return svg_path
+
+    # Stack multiple pages vertically inside one clean composite SVG document
+    gap = 24.0
+    max_w = max(w for w, _, _ in page_svgs)
+    total_h = sum(h for _, h, _ in page_svgs) + gap * max(0, len(page_svgs) - 1)
+    chunks = [
+        f'<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'version="1.1" width="{max_w:.2f}" height="{total_h:.2f}" viewBox="0 0 {max_w:.2f} {total_h:.2f}">'
+    ]
+    y_off = 0.0
+    for w, h, raw_svg in page_svgs:
+        # Strip XML declaration if present and position nested <svg>
+        cleaned = re.sub(r"<\?xml[^>]*\?>", "", raw_svg).strip()
+        cleaned = re.sub(r"<svg\b", f'<svg x="0" y="{y_off:.2f}"', cleaned, count=1)
+        chunks.append(cleaned)
+        y_off += h + gap
+    chunks.append("</svg>")
+    svg_path.write_text("\n".join(chunks), encoding="utf-8")
+    return svg_path
+
+
+def svg_to_pdf(
+    svg_path: Path,
+    pdf_path: Path,
+    options: Optional[ConversionOptions] = None,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    """Render SVG vector graphics to crisp PDF via headless Chrome/Edge."""
+    import html as html_lib
+    from app.utils.office import html_to_pdf_chrome
+
+    options = options or ConversionOptions()
+    svg_raw = svg_path.read_text(encoding="utf-8", errors="ignore")
+    bg = "#FFFFFF"
+    html_doc = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>{html_lib.escape(svg_path.stem)}</title>
+<style>
+@page {{ size: auto; margin: 10mm; background: {bg}; }}
+html, body {{ margin: 0; padding: 0; background: {bg}; }}
+svg {{ max-width: 100%; height: auto; display: block; }}
+</style>
+</head>
+<body>{svg_raw}</body>
+</html>"""
+    with tempfile.TemporaryDirectory(prefix="docmorph_svg_") as tmpdir:
+        tmp_html = Path(tmpdir) / f"{svg_path.stem}.html"
+        tmp_html.write_text(html_doc, encoding="utf-8")
+        html_to_pdf_chrome(tmp_html, pdf_path)
+    return pdf_path

@@ -93,7 +93,7 @@ def _extract_plain_text_for_score(path: Path) -> str:
             psd = PSDImage.open(str(path))
             items, _, _, _ = _extract_psd_type_layers(psd)
             return "\n".join(it["text"] for it in items)
-        if ext in ("html", "htm"):
+        if ext in ("html", "htm", "svg"):
             from bs4 import BeautifulSoup
             soup = BeautifulSoup(path.read_text(encoding="utf-8", errors="ignore"), "lxml")
             return soup.get_text(" ", strip=True)

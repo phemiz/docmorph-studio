@@ -621,6 +621,12 @@ def convert_to_pdf(
         _slice_pdf_pages(output_pdf_path, options.page_range)
         return output_pdf_path
 
+    if ext == "svg":
+        from app.converters.design_formats import svg_to_pdf
+        svg_to_pdf(input_path, output_pdf_path, options=options, warnings=warnings)
+        _slice_pdf_pages(output_pdf_path, options.page_range)
+        return output_pdf_path
+
     if ext in ("pptx", "ppt", "ppsx", "pps", "potx", "pptm", "odp"):
         try:
             ppt_to_pdf_com(input_path, output_pdf_path)

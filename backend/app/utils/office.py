@@ -293,6 +293,40 @@ def ppt_to_pdf_com(input_path: Path, pdf_path: Path) -> None:
     ppt_convert(input_path, pdf_path, "pdf")
 
 
+def _list_corel_pids() -> set[int]:
+    if os.name != "nt":
+        return set()
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq CorelDRW.exe", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        pids: set[int] = set()
+        for line in proc.stdout.splitlines():
+            parts = [p.strip().strip('"') for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].lower() == "coreldrw.exe" and parts[1].isdigit():
+                pids.add(int(parts[1]))
+        return pids
+    except Exception:
+        return set()
+
+
+def _kill_pids(pids: set[int]) -> None:
+    for pid in pids:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+
+
 def coreldraw_convert(input_path: Path, output_path: Path, target_ext: str) -> None:
     """Convert CorelDRAW files (.cdr, .cdt, .cmx) to PDF or import PDF to .cdr via CorelDRAW COM."""
     if not _is_com_progid_installed("CorelDRAW.Application"):
@@ -311,12 +345,33 @@ def coreldraw_convert(input_path: Path, output_path: Path, target_ext: str) -> N
         app = None
         doc = None
         launched_new = False
+        pre_pids = _list_corel_pids()
         try:
-            try:
-                app = win32com.client.GetActiveObject("CorelDRAW.Application")
-            except Exception:
-                app = win32com.client.DispatchEx("CorelDRAW.Application")
-                launched_new = True
+            for prog_id in ("CorelDRAW.Application", "CorelDRAW.Application.26"):
+                try:
+                    app = win32com.client.GetActiveObject(prog_id)
+                    break
+                except Exception:
+                    app = None
+
+            if app is None:
+                try:
+                    app = win32com.client.DispatchEx("CorelDRAW.Application")
+                    launched_new = True
+                except Exception as exc:
+                    # Clean up any hung CorelDRW.exe /Automation -Embedding process spawned by COM failure
+                    new_pids = _list_corel_pids() - pre_pids
+                    if new_pids:
+                        _kill_pids(new_pids)
+                    err_str = str(exc)
+                    if "-2146959355" in err_str or "Server execution failed" in err_str:
+                        raise RuntimeError(
+                            "CorelDRAW COM could not start automatically (-2146959355: Server execution failed). "
+                            "Your CorelDRAW installation may be waiting on sign-in/welcome screen or have VBA/COM automation disabled. "
+                            "Tip: Open CorelDRAW first and retry, or export to SVG (Vector) which CorelDRAW opens with editable vectors, fonts, and colors."
+                        ) from exc
+                    raise RuntimeError(f"CorelDRAW COM launch failed: {exc}") from exc
+
             try:
                 app.Visible = False
             except Exception:
@@ -353,6 +408,10 @@ def coreldraw_convert(input_path: Path, output_path: Path, target_ext: str) -> N
                     pass
                 doc = None
             if app is not None:
+                try:
+                    app.EventsEnabled = True
+                except Exception:
+                    pass
                 try:
                     app.Optimization = False
                 except Exception:

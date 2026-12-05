@@ -1489,6 +1489,10 @@ def convert_pdf_to_doc(
         from app.converters.design_formats import pdf_to_psd
         return pdf_to_psd(pdf_path, output_path, options=options, warnings=warnings)
 
+    if target == "svg":
+        from app.converters.design_formats import pdf_to_svg
+        return pdf_to_svg(pdf_path, output_path, options=options, warnings=warnings)
+
     if target == "cdr":
         from app.converters.design_formats import pdf_to_cdr
         return pdf_to_cdr(pdf_path, output_path, warnings=warnings)

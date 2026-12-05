@@ -75,6 +75,7 @@ function getFormatIcon(ext: string) {
     case 'cdr':
     case 'cdt':
     case 'cmx':
+    case 'svg':
     case 'psd':
     case 'psb':
       return ImageIcon
