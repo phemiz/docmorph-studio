@@ -1,0 +1,29 @@
+# Python / Backend
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+backend/.venv/
+backend/data/
+backend/.env
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+
+# Desktop Packaging & Build Outputs
+desktop/build/
+desktop/dist/
+release/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

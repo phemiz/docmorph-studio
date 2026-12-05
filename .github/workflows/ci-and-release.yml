@@ -1,0 +1,78 @@
+name: CI & Windows Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install backend dependencies & run pytest
+        shell: pwsh
+        run: |
+          cd backend
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+          .\.venv\Scripts\python.exe -m pytest tests/test_conversions.py -v
+
+      - name: Build & lint frontend
+        shell: pwsh
+        run: |
+          cd frontend
+          npm ci
+          npm run lint
+          npm run build
+
+  build-windows-release:
+    needs: test-and-lint
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install frontend & desktop build dependencies
+        shell: pwsh
+        run: |
+          cd frontend
+          npm ci
+          cd ..\backend
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+          .\.venv\Scripts\python.exe -m pip install -r ..\desktop\requirements-desktop.txt
+          choco install innosetup -y
+
+      - name: Build Portable EXE & Windows Setup Installer
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\desktop\build_windows.ps1
+
+      - name: Upload Windows Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/DocMorph-Studio-Setup.exe
+            release/DocMorphStudio-Portable.exe

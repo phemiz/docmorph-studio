@@ -1,0 +1,500 @@
+from __future__ import annotations
+import io
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+import fitz
+import pytest
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Pt, RGBColor
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw, ImageFont
+
+# Ensure backend root is importable
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.converters.forward import convert_to_pdf
+from app.converters.inspector import inspect_document
+from app.converters.reverse import convert_pdf_to_doc
+from app.main import app
+from app.models import ConversionOptions
+
+
+# ---------------------------------------------------------------------------
+# Fixture helpers to synthesize rich styled test documents
+# ---------------------------------------------------------------------------
+
+def _create_styled_docx(path: Path) -> Path:
+    doc = Document()
+
+    # Set colored page background (#F0F4F8) + displayBackgroundShape
+    bg = OxmlElement("w:background")
+    bg.set(qn("w:color"), "F0F4F8")
+    doc.element.insert(0, bg)
+    disp = OxmlElement("w:displayBackgroundShape")
+    doc.settings.element.append(disp)
+
+    # Heading with custom font, size, bold, color
+    p1 = doc.add_paragraph()
+    r1 = p1.add_run("DocMorph Studio Quarterly Report")
+    r1.font.name = "Georgia"
+    r1.font.size = Pt(18.5)
+    r1.bold = True
+    r1.font.color.rgb = RGBColor(0x1E, 0x3A, 0x8A)
+
+    # Body paragraph with italic, colored text, and yellow highlighted run
+    p2 = doc.add_paragraph()
+    r2a = p2.add_run("Executive Summary: ")
+    r2a.font.name = "Calibri"
+    r2a.font.size = Pt(11.5)
+    r2a.bold = True
+    r2a.italic = True
+    r2a.font.color.rgb = RGBColor(0xB9, 0x1C, 0x1C)
+
+    r2b = p2.add_run("Revenue increased by 24% across all regions.")
+    r2b.font.name = "Calibri"
+    r2b.font.size = Pt(11.5)
+    r2b.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+    rPr = r2b._r.get_or_add_rPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), "FEF08A")
+    rPr.append(shd)
+
+    # Table with shaded header
+    tbl = doc.add_table(rows=2, cols=2)
+    headers = ["Metric", "Result"]
+    values = ["Conversion Fidelity", "98.5%"]
+    for c_i, htxt in enumerate(headers):
+        cell = tbl.cell(0, c_i)
+        tcPr = cell._tc.get_or_add_tcPr()
+        cshd = OxmlElement("w:shd")
+        cshd.set(qn("w:val"), "clear")
+        cshd.set(qn("w:color"), "auto")
+        cshd.set(qn("w:fill"), "1E3A8A")
+        tcPr.append(cshd)
+        run = cell.paragraphs[0].add_run(htxt)
+        run.font.name = "Calibri"
+        run.font.size = Pt(11)
+        run.bold = True
+        run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+    for c_i, vtxt in enumerate(values):
+        cell = tbl.cell(1, c_i)
+        run = cell.paragraphs[0].add_run(vtxt)
+        run.font.name = "Calibri"
+        run.font.size = Pt(10.5)
+        run.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+    doc.save(str(path))
+    return path
+
+
+def _create_styled_pdf(path: Path) -> Path:
+    """Create a rich multi-color/background PDF with table, highlight rect, and custom fonts/sizes."""
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+
+    # Full page soft cream background (#FAF5EB)
+    page.draw_rect(page.rect, color=None, fill=(250 / 255, 245 / 255, 235 / 255))
+
+    # Title in deep indigo (#1E3A8A)
+    page.insert_text(
+        fitz.Point(56, 80),
+        "Styled Architecture Brief",
+        fontname="helv",
+        fontsize=20.0,
+        color=(30 / 255, 58 / 255, 138 / 255),
+    )
+
+    # Inline yellow highlight box (#FEF08A) behind crimson text (#B91C1C)
+    hl_rect = fitz.Rect(54, 108, 360, 132)
+    page.draw_rect(hl_rect, color=None, fill=(254 / 255, 240 / 255, 138 / 255))
+    page.insert_text(
+        fitz.Point(58, 125),
+        "Highlighted critical status: Active",
+        fontname="tiro",
+        fontsize=12.5,
+        color=(185 / 255, 28 / 255, 28 / 255),
+    )
+
+    # Regular body paragraph
+    page.insert_text(
+        fitz.Point(56, 165),
+        "Standard paragraph preserving exact font size and color metrics.",
+        fontname="helv",
+        fontsize=11.5,
+        color=(15 / 255, 23 / 255, 42 / 255),
+    )
+
+    # Draw a 2x2 table with shaded header (#3B5BDB)
+    # Header row
+    page.draw_rect(fitz.Rect(56, 200, 260, 228), color=(0.2, 0.2, 0.2), fill=(59 / 255, 91 / 255, 219 / 255), width=0.8)
+    page.draw_rect(fitz.Rect(260, 200, 480, 228), color=(0.2, 0.2, 0.2), fill=(59 / 255, 91 / 255, 219 / 255), width=0.8)
+    page.insert_text(fitz.Point(64, 218), "Component", fontname="hebo", fontsize=11.0, color=(1, 1, 1))
+    page.insert_text(fitz.Point(268, 218), "Status", fontname="hebo", fontsize=11.0, color=(1, 1, 1))
+
+    # Data row
+    page.draw_rect(fitz.Rect(56, 228, 260, 256), color=(0.4, 0.4, 0.4), fill=(1, 1, 1), width=0.8)
+    page.draw_rect(fitz.Rect(260, 228, 480, 256), color=(0.4, 0.4, 0.4), fill=(1, 1, 1), width=0.8)
+    page.insert_text(fitz.Point(64, 246), "Vector Engine", fontname="helv", fontsize=10.5, color=(0.06, 0.09, 0.16))
+    page.insert_text(fitz.Point(268, 246), "Verified", fontname="helv", fontsize=10.5, color=(0.06, 0.45, 0.25))
+
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _create_scanned_pdf(path: Path) -> Path:
+    """Create an image-only PDF (no selectable text) for OCR verification."""
+    img = Image.new("RGB", (1200, 1600), (245, 247, 250))
+    draw = ImageDraw.Draw(img)
+    # Try loading a clean Windows TTF so OCR reads large sharp letters reliably
+    font_lg = None
+    for candidate in (r"C:\Windows\Fonts\arial.ttf", r"C:\Windows\Fonts\calibri.ttf", r"C:\Windows\Fonts\segoeui.ttf"):
+        if Path(candidate).exists():
+            font_lg = ImageFont.truetype(candidate, 46)
+            font_md = ImageFont.truetype(candidate, 32)
+            break
+    if font_lg is None:
+        font_lg = ImageFont.load_default()
+        font_md = font_lg
+
+    draw.text((100, 140), "INVOICE DOCUMENT 2026", fill=(20, 45, 130), font=font_lg)
+    draw.text((100, 240), "Total Amount Due: $1,450.00", fill=(15, 23, 42), font=font_md)
+    draw.text((100, 310), "Payment Status: Approved", fill=(16, 120, 60), font=font_md)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_image(page.rect, stream=buf.read())
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Unit & Conversion Engine Tests
+# ---------------------------------------------------------------------------
+
+def test_doc_to_pdf_conversions(tmp_path: Path):
+    docx_src = _create_styled_docx(tmp_path / "styled.docx")
+    html_src = tmp_path / "sample.html"
+    html_src.write_text(
+        "<html><body style='background:#EDF2FF;color:#1E293B;font-family:Arial;'>"
+        "<h1 style='color:#3B5BDB;'>HTML Heading</h1><p>Styled HTML paragraph.</p></body></html>",
+        encoding="utf-8",
+    )
+    md_src = tmp_path / "notes.md"
+    md_src.write_text("# Markdown Title\n\n- Item one\n- Item two\n\n| ColA | ColB |\n| --- | --- |\n| 1 | 2 |\n", encoding="utf-8")
+    txt_src = tmp_path / "readme.txt"
+    txt_src.write_text("Plain text line one.\nPlain text line two.\n", encoding="utf-8")
+
+    for src, expected_substr in [
+        (docx_src, "Quarterly Report"),
+        (html_src, "HTML Heading"),
+        (md_src, "Markdown Title"),
+        (txt_src, "Plain text line one"),
+    ]:
+        out_pdf = tmp_path / f"{src.stem}_out.pdf"
+        convert_to_pdf(src, out_pdf, ConversionOptions(preserve_background=True, theme="paper"))
+        assert out_pdf.exists() and out_pdf.stat().st_size > 1000
+        doc = fitz.open(str(out_pdf))
+        try:
+            full_text = "\n".join(p.get_text("text") for p in doc)
+            assert expected_substr in full_text
+        finally:
+            doc.close()
+
+
+def test_pdf_inspector_extracts_styles_and_background(tmp_path: Path):
+    pdf_src = _create_styled_pdf(tmp_path / "styled.pdf")
+    res = inspect_document(pdf_src, file_id="test_insp_1", original_filename="styled.pdf")
+    assert res.page_count == 1
+    assert res.is_scanned is False
+    assert res.fingerprint.has_page_background is True
+    assert res.fingerprint.page_background_color is not None
+    # Soft cream #FAF5EB should be detected
+    assert res.fingerprint.page_background_color.upper() == "#FAF5EB"
+    assert len(res.fingerprint.fonts) >= 1
+    assert len(res.fingerprint.text_colors) >= 2
+    assert "#FEF08A" in [c.upper() for c in res.fingerprint.background_colors]
+    assert len(res.preview_pages) == 1
+
+
+@pytest.mark.parametrize("mode", ["exact", "flow"])
+def test_pdf_to_docx_preserves_styles_and_background(tmp_path: Path, mode: str):
+    pdf_src = _create_styled_pdf(tmp_path / "styled.pdf")
+    out_docx = tmp_path / f"out_{mode}.docx"
+    opts = ConversionOptions(
+        preserve_background=True,
+        font_overrides={"Helvetica": "Arial"},
+        auto_ocr=False,
+    )
+    convert_pdf_to_doc(pdf_src, out_docx, target_format="docx", mode=mode, options=opts)
+    assert out_docx.exists() and out_docx.stat().st_size > 2000
+
+    doc = Document(str(out_docx))
+    # Verify page background XML was preserved (#FAF5EB)
+    bg_elem = doc.element.find(qn("w:background"))
+    assert bg_elem is not None
+    assert bg_elem.get(qn("w:color")).upper() == "FAF5EB"
+    assert doc.settings.element.find(qn("w:displayBackgroundShape")) is not None
+
+    # Gather text, colors, sizes, fonts, and shading across paragraphs and tables
+    all_texts = []
+    all_fonts = set()
+    all_colors = set()
+    all_sizes = set()
+    has_shading = False
+
+    def inspect_para(p):
+        nonlocal has_shading
+        all_texts.append(p.text)
+        pPr = p._p.find(qn("w:pPr"))
+        if pPr is not None and pPr.find(qn("w:shd")) is not None:
+            has_shading = True
+        for r in p.runs:
+            if r.font.name:
+                all_fonts.add(r.font.name)
+            if r.font.size:
+                all_sizes.add(round(r.font.size.pt, 1))
+            if r.font.color and r.font.color.rgb:
+                all_colors.add(str(r.font.color.rgb).upper())
+            rPr = r._r.find(qn("w:rPr"))
+            if rPr is not None and rPr.find(qn("w:shd")) is not None:
+                has_shading = True
+
+    for p in doc.paragraphs:
+        inspect_para(p)
+    for t in doc.tables:
+        for row in t.rows:
+            for cell in row.cells:
+                tcPr = cell._tc.find(qn("w:tcPr"))
+                if tcPr is not None and tcPr.find(qn("w:shd")) is not None:
+                    has_shading = True
+                for p in cell.paragraphs:
+                    inspect_para(p)
+
+    joined = "\n".join(all_texts)
+    assert "Styled Architecture Brief" in joined
+    assert "Highlighted critical status" in joined
+    assert "Arial" in all_fonts
+    assert any(sz >= 18.0 for sz in all_sizes)
+    assert len(all_colors) >= 2
+    if mode == "flow":
+        assert has_shading is True
+
+
+def test_pdf_to_other_doc_formats(tmp_path: Path):
+    pdf_src = _create_styled_pdf(tmp_path / "styled.pdf")
+
+    # HTML (exact & flow)
+    html_exact = tmp_path / "exact.html"
+    convert_pdf_to_doc(pdf_src, html_exact, "html", mode="exact")
+    html_content = html_exact.read_text(encoding="utf-8")
+    assert "Styled Architecture Brief" in html_content
+    assert "#FAF5EB" in html_content.upper()
+    assert "#1E3A8A" in html_content.upper()
+
+    # RTF
+    rtf_out = tmp_path / "out.rtf"
+    convert_pdf_to_doc(pdf_src, rtf_out, "rtf", mode="flow")
+    rtf_txt = rtf_out.read_text(encoding="utf-8", errors="ignore")
+    assert rtf_txt.startswith("{\\rtf1")
+    assert "Styled Architecture Brief" in rtf_txt
+
+    # ODT
+    odt_out = tmp_path / "out.odt"
+    convert_pdf_to_doc(pdf_src, odt_out, "odt", mode="flow")
+    assert odt_out.exists() and odt_out.stat().st_size > 1000
+    assert zipfile.is_zipfile(odt_out)
+
+    # PPTX
+    pptx_out = tmp_path / "out.pptx"
+    convert_pdf_to_doc(pdf_src, pptx_out, "pptx", mode="flow")
+    assert pptx_out.exists() and pptx_out.stat().st_size > 5000
+
+    # MD & TXT
+    md_out = tmp_path / "out.md"
+    convert_pdf_to_doc(pdf_src, md_out, "md", mode="flow")
+    assert "# Styled Architecture Brief" in md_out.read_text(encoding="utf-8")
+
+    txt_out = tmp_path / "out.txt"
+    convert_pdf_to_doc(pdf_src, txt_out, "txt", mode="flow")
+    assert "Styled Architecture Brief" in txt_out.read_text(encoding="utf-8")
+
+
+def test_scanned_pdf_ocr_to_docx_and_txt(tmp_path: Path):
+    scanned_pdf = _create_scanned_pdf(tmp_path / "scanned.pdf")
+    insp = inspect_document(scanned_pdf, file_id="test_scan_1", original_filename="scanned.pdf")
+    assert insp.is_scanned is True
+
+    out_docx = tmp_path / "ocr_out.docx"
+    convert_pdf_to_doc(scanned_pdf, out_docx, target_format="docx", mode="ocr", options=ConversionOptions(dpi=250))
+    assert out_docx.exists() and out_docx.stat().st_size > 2000
+    doc = Document(str(out_docx))
+    docx_txt = "\n".join(p.text for p in doc.paragraphs)
+    assert "INVOICE" in docx_txt.upper()
+    assert "1,450" in docx_txt or "1450" in docx_txt
+
+    out_txt = tmp_path / "ocr_out.txt"
+    # Verify auto_ocr=True triggers automatically even when mode="flow"
+    convert_pdf_to_doc(
+        scanned_pdf,
+        out_txt,
+        target_format="txt",
+        mode="flow",
+        options=ConversionOptions(auto_ocr=True, dpi=250),
+    )
+    txt_content = out_txt.read_text(encoding="utf-8")
+    assert "INVOICE" in txt_content.upper()
+
+
+# ---------------------------------------------------------------------------
+# FastAPI End-to-End API Contract Tests
+# ---------------------------------------------------------------------------
+
+def test_fastapi_endpoints_end_to_end(tmp_path: Path):
+    client = TestClient(app)
+
+    # 1. Health, formats, system-fonts
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["status"] == "ok"
+
+    r_fmt = client.get("/api/formats")
+    assert r_fmt.status_code == 200
+    assert "pdf" in r_fmt.json()["inputs"]
+    assert "docx" in r_fmt.json()["matrix"]["pdf"]
+
+    r_fonts = client.get("/api/system-fonts")
+    assert r_fonts.status_code == 200
+    assert len(r_fonts.json()["fonts"]) > 5
+
+    # 2. Inspect PDF
+    pdf_path = _create_styled_pdf(tmp_path / "api_test.pdf")
+    with open(pdf_path, "rb") as f:
+        r_insp = client.post("/api/inspect", files={"file": ("api_test.pdf", f, "application/pdf")})
+    assert r_insp.status_code == 200
+    insp_data = r_insp.json()
+    file_id = insp_data["file_id"]
+    assert insp_data["page_count"] == 1
+    assert insp_data["fingerprint"]["has_page_background"] is True
+
+    # Preview endpoint check
+    r_prev = client.get(insp_data["preview_pages"][0])
+    assert r_prev.status_code == 200
+    assert r_prev.headers["content-type"] == "image/png"
+
+    # 3. Single Convert + Job Poll + Download
+    r_conv = client.post("/api/convert", json={
+        "file_id": file_id,
+        "target_format": "docx",
+        "mode": "flow",
+        "options": {"preserve_background": True},
+    })
+    assert r_conv.status_code == 200
+    job_id = r_conv.json()["job_id"]
+
+    job_data = None
+    for _ in range(30):
+        rj = client.get(f"/api/jobs/{job_id}")
+        assert rj.status_code == 200
+        job_data = rj.json()
+        if job_data["status"] in ("done", "error"):
+            break
+        time.sleep(0.2)
+    assert job_data is not None and job_data["status"] == "done", job_data
+    assert job_data["fidelity_score"] is not None and job_data["fidelity_score"] > 50.0
+    assert len(job_data["converted_previews"]) >= 1
+
+    r_dl = client.get(job_data["download_url"])
+    assert r_dl.status_code == 200
+    assert len(r_dl.content) > 2000
+
+    # 4. Batch convert + ZIP download
+    r_batch = client.post("/api/batch/convert", json={
+        "items": [
+            {"file_id": file_id, "target_format": "html", "mode": "exact", "options": {}},
+            {"file_id": file_id, "target_format": "txt", "mode": "flow", "options": {}},
+        ]
+    })
+    assert r_batch.status_code == 200
+    batch_id = r_batch.json()["batch_id"]
+    b_data = None
+    for _ in range(30):
+        rb = client.get(f"/api/batch/{batch_id}")
+        assert rb.status_code == 200
+        b_data = rb.json()
+        if b_data["status"] == "done":
+            break
+        time.sleep(0.2)
+    assert b_data is not None and b_data["status"] == "done"
+
+    r_zip = client.get(f"/api/batch/{batch_id}/download")
+    assert r_zip.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
+        names = zf.namelist()
+        assert "api_test.html" in names
+        assert "api_test.txt" in names
+
+    # 5. History & Delete
+    r_hist = client.get("/api/history")
+    assert r_hist.status_code == 200
+    assert any(it["job_id"] == job_id for it in r_hist.json()["items"])
+
+    r_del = client.delete(f"/api/history/{job_id}")
+    assert r_del.status_code == 200
+    r_hist2 = client.get("/api/history")
+    assert not any(it["job_id"] == job_id for it in r_hist2.json()["items"])
+
+    # Clean up batch job history entries created by test
+    for bjob in b_data["jobs"]:
+        client.delete(f"/api/history/{bjob['job_id']}")
+
+
+def test_multipage_dense_pdf_pagination_and_heading_separation(tmp_path: Path):
+    """Regression test: dense 2-page PDF with bullets + headings keeps 2 pages and separates headings."""
+    from app.utils.office import word_convert
+
+    pdf_path = tmp_path / "dense_2page.pdf"
+    doc = fitz.open()
+    for pno in range(2):
+        page = doc.new_page(width=595, height=842)
+        y = 42.0
+        page.insert_text(fitz.Point(50, y), f"Section {pno + 1} Overview", fontname="helv", fontsize=18.0, color=(0.1, 0.2, 0.5))
+        y += 26.0
+        for b_idx in range(18):
+            page.insert_text(fitz.Point(68, y), f"\u2022 Bullet item {b_idx + 1} with collaborative exchange details.", fontname="helv", fontsize=10.0, color=(0.1, 0.1, 0.1))
+            y += 18.0
+            if b_idx == 8:
+                page.insert_text(fitz.Point(50, y), "High School Exchange", fontname="helv", fontsize=18.0, color=(0.1, 0.2, 0.5))
+                y += 24.0
+    doc.save(str(pdf_path))
+    doc.close()
+
+    for mode in ("exact", "flow"):
+        out_docx = tmp_path / f"dense_{mode}.docx"
+        convert_pdf_to_doc(pdf_path, out_docx, "docx", mode=mode, options=ConversionOptions(preserve_background=True))
+        d = Document(str(out_docx))
+        # Ensure heading was NOT merged onto bullet item 9
+        para_texts = [p.text.strip() for p in d.paragraphs if p.text.strip()]
+        assert any(t == "High School Exchange" for t in para_texts), f"{mode} merged heading: {para_texts}"
+        # Render via Word COM and confirm exact 2-page count (no 3rd orphan page)
+        rendered_pdf = tmp_path / f"dense_{mode}_rendered.pdf"
+        word_convert(out_docx, rendered_pdf, "pdf")
+        rdoc = fitz.open(str(rendered_pdf))
+        try:
+            assert len(rdoc) == 2, f"{mode} expanded to {len(rdoc)} pages"
+        finally:
+            rdoc.close()
