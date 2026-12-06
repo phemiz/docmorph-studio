@@ -179,6 +179,15 @@ export function VisualPreviewer({
         </div>
       </div>
 
+      {job.output_filename?.toLowerCase().endsWith('.svg') && (
+        <div className="px-4 py-2 border-b border-dm-border bg-dm-tint/50 text-[11px] text-dm-text flex items-center gap-2">
+          <Sparkles className="w-3.5 h-3.5 text-dm-accent shrink-0" />
+          <span>
+            <strong>CorelDRAW Tip:</strong> Drag this <span className="font-mono-metric">.svg</span> file straight into an open CorelDRAW workspace (or right-click → <em>Open with → CorelDRAW</em>, since double-clicking opens it in a browser), then press <span className="font-mono-metric font-semibold">Ctrl+U</span> (<em>Ungroup All</em>) to edit text, vectors, and backgrounds individually.
+          </span>
+        </div>
+      )}
+
       {/* Preview Controls Toolbar */}
       <div className="px-4 py-2.5 border-b border-dm-border bg-dm-card flex flex-wrap items-center justify-between gap-3">
         {/* View Mode Switch + Sync Scroll */}

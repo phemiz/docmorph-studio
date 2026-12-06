@@ -634,18 +634,21 @@ def _raster_page_to_editable_svg(
     img: Image.Image,
     page_w: float,
     page_h: float,
-    mode: str = "flow",
+    mode: str = "exact",
     options: Optional[ConversionOptions] = None,
 ) -> str:
     """
     Convert a raster image or scanned PDF page into an editable CorelDRAW-compatible SVG:
     - <g id="Page_Background">: detected solid page background
-    - <g id="Vector_Shapes">: OpenCV color-quantized smoothed vector <path> shapes (in flow/ocr mode)
-      or <g id="Artwork_Layer">: crisp embedded image (in exact mode)
-    - <g id="Editable_Text">: RapidOCR extracted <text> nodes with estimated font size and ink color
+    - <g id="Artwork_and_Graphics">: (exact/flow) high-res original borders/crests/watermarks with
+      ONLY extracted horizontal text ink cleanly inpainted so visuals stay ~95%+ faithful
+    - <g id="Vector_Shapes">: geometric borders/boxes/lines (exact/flow) or high-detail 20-color
+      pure OpenCV vector <path> trace (ocr mode)
+    - <g id="Editable_Text">: RapidOCR extracted horizontal <text> nodes with bold, color, and exact width
     """
     import base64
     import html as html_lib
+    import math
     import cv2
 
     options = options or ConversionOptions()
@@ -657,7 +660,7 @@ def _raster_page_to_editable_svg(
     edge_bg = _sample_image_edge_bg(rgb_img) or "#FFFFFF"
     bg_rgb = tuple(int(edge_bg[i : i + 2], 16) for i in (1, 3, 5))
 
-    # 1. Extract editable text lines via RapidOCR
+    # 1. Extract horizontal editable text lines via RapidOCR & build tight ink-only inpaint mask
     arr_rgb = np.asarray(rgb_img, dtype=np.uint8)
     text_elements: List[str] = []
     text_mask = np.zeros((img_h, img_w), dtype=np.uint8)
@@ -671,55 +674,76 @@ def _raster_page_to_editable_svg(
                 for item in res:
                     box, txt, conf = item
                     txt_clean = str(txt or "").strip()
-                    if not txt_clean or float(conf) < 0.35:
+                    if not txt_clean or float(conf) < 0.42:
                         continue
+
+                    # Skip tilted/diagonal watermarks (e.g. rotated "SAMPLE ONLY") so they stay on artwork
+                    dx = float(box[1][0]) - float(box[0][0])
+                    dy = float(box[1][1]) - float(box[0][1])
+                    angle_deg = abs(math.degrees(math.atan2(dy, dx)))
+                    if angle_deg > 10.0:
+                        continue
+
                     xs = [int(round(float(pt[0]))) for pt in box]
                     ys = [int(round(float(pt[1]))) for pt in box]
                     x0 = max(0, min(xs))
                     y0 = max(0, min(ys))
                     x1 = min(img_w - 1, max(xs))
                     y1 = min(img_h - 1, max(ys))
-                    if x1 <= x0 or y1 <= y0:
+                    bw = x1 - x0
+                    bh = y1 - y0
+                    if bw < 4 or bh < 4:
                         continue
 
-                    # Mark mask to remove rasterized text before vector tracing
-                    pad = 2
-                    cv2.rectangle(
-                        text_mask,
-                        (max(0, x0 - pad), max(0, y0 - pad)),
-                        (min(img_w - 1, x1 + pad), min(img_h - 1, y1 + pad)),
-                        255,
-                        -1,
-                    )
-
-                    # Sample ink color (pixel farthest from local background)
                     crop = arr_rgb[y0 : y1 + 1, x0 : x1 + 1]
-                    flat = crop.reshape(-1, 3).astype(np.int16)
-                    # Estimate local border color
+                    ch, cw = crop.shape[:2]
                     border = np.vstack([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]]).astype(np.int16)
                     local_bg = np.median(border, axis=0)
-                    dists = np.linalg.norm(flat - local_bg, axis=1)
-                    ink_pixels = flat[dists > max(28.0, float(np.percentile(dists, 72)))]
+                    dists_2d = np.linalg.norm(crop.astype(np.int16) - local_bg, axis=2)
+
+                    # Tight ink-only mask so nearby borders, seals, or faint watermarks aren't wiped
+                    thresh = max(26.0, float(np.percentile(dists_2d, 70)))
+                    ink_2d = (dists_2d > thresh).astype(np.uint8) * 255
+                    if not np.any(ink_2d):
+                        continue
+                    ink_dilated = cv2.dilate(ink_2d, np.ones((3, 3), np.uint8), iterations=1)
+                    text_mask[y0 : y1 + 1, x0 : x1 + 1] = np.maximum(
+                        text_mask[y0 : y1 + 1, x0 : x1 + 1], ink_dilated
+                    )
+
+                    ink_pixels = crop[dists_2d > thresh]
                     if len(ink_pixels) > 0:
                         ink_med = np.median(ink_pixels, axis=0).astype(int)
                         ink_hex = rgb_tuple_to_hex((int(ink_med[0]), int(ink_med[1]), int(ink_med[2])))
                     else:
                         ink_hex = "#0F172A"
 
-                    box_h_pt = max(6.0, (y1 - y0) * sy)
-                    font_size_pt = round(box_h_pt * 0.82, 2)
-                    font_fam = resolve_font_name("Arial", options.font_overrides)
+                    ink_ratio = float(np.count_nonzero(ink_2d)) / max(1, ch * cw)
+                    box_h_pt = max(5.5, bh * sy)
+                    font_size_pt = round(box_h_pt * 0.80, 2)
+                    is_bold = ink_ratio >= 0.27 or (txt_clean.isupper() and box_h_pt >= 11.5)
+                    avg_char_w = bw / max(1, len(txt_clean))
+                    if avg_char_w < bh * 0.44:
+                        font_fam = resolve_font_name("Arial Narrow", options.font_overrides)
+                        font_stack = f"{html_lib.escape(font_fam)}, Arial Narrow, Arial, sans-serif"
+                    else:
+                        font_fam = resolve_font_name("Arial", options.font_overrides)
+                        font_stack = f"{html_lib.escape(font_fam)}, Arial, sans-serif"
+
                     tx = round(x0 * sx, 2)
-                    ty = round((y1 - (y1 - y0) * 0.14) * sy, 2)
+                    ty = round((y1 - bh * 0.16) * sy, 2)
+                    target_len = round(bw * sx, 2)
+                    weight_attr = ' font-weight="bold"' if is_bold else ""
+                    len_attr = f' textLength="{target_len}" lengthAdjust="spacingAndGlyphs"' if len(txt_clean) >= 3 and target_len > 8 else ""
                     text_elements.append(
-                        f'<text x="{tx}" y="{ty}" font-family="{html_lib.escape(font_fam)}, Arial, sans-serif" '
-                        f'font-size="{font_size_pt}" fill="{ink_hex}">{html_lib.escape(txt_clean)}</text>'
+                        f'<text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr} '
+                        f'font-size="{font_size_pt}" fill="{ink_hex}"{len_attr}>{html_lib.escape(txt_clean)}</text>'
                     )
         except Exception:
             pass
 
     svg_parts = [
-        f'<?xml version="1.0" encoding="UTF-8"?>',
+        '<?xml version="1.0" encoding="UTF-8"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
         f'version="1.1" width="{page_w:.2f}" height="{page_h:.2f}" viewBox="0 0 {page_w:.2f} {page_h:.2f}">',
     ]
@@ -728,63 +752,94 @@ def _raster_page_to_editable_svg(
             f'  <g id="Page_Background"><rect x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg}"/></g>'
         )
 
-    if mode == "exact":
-        # Embed clean raster artwork (inpainted beneath editable OCR text if text extracted)
+    if mode in ("exact", "flow"):
+        # High-fidelity artwork layer with ONLY horizontal text ink cleanly inpainted
         art_img = rgb_img
         if text_elements and np.any(text_mask):
             bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
-            cleaned_bgr = cv2.inpaint(bgr, text_mask, 3, cv2.INPAINT_TELEA)
+            cleaned_bgr = cv2.inpaint(bgr, text_mask, 2, cv2.INPAINT_TELEA)
             art_img = Image.fromarray(cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB))
+
         buf = io.BytesIO()
         art_img.save(buf, format="PNG")
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         svg_parts.append(
-            f'  <g id="Artwork_Layer"><image x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" '
+            f'  <g id="Artwork_and_Graphics"><image x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" '
             f'xlink:href="data:image/png;base64,{b64}"/></g>'
         )
+
+        # In flow mode, also extract crisp geometric vector lines/rectangles (boxes, signature rules)
+        if mode == "flow":
+            try:
+                gray = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2GRAY)
+                if np.any(text_mask):
+                    gray[text_mask > 0] = 255
+                edges = cv2.Canny(gray, 60, 160)
+                lines = cv2.HoughLinesP(
+                    edges,
+                    1,
+                    np.pi / 180,
+                    threshold=80,
+                    minLineLength=max(40, int(min(img_w, img_h) * 0.08)),
+                    maxLineGap=6,
+                )
+                vec_lines: List[str] = []
+                if lines is not None:
+                    for ln in lines[:80]:
+                        lx1, ly1, lx2, ly2 = [int(v) for v in ln[0]]
+                        # Keep strictly horizontal or vertical geometric lines/boxes
+                        if abs(ly2 - ly1) <= 2 or abs(lx2 - lx1) <= 2:
+                            mx = max(0, min(img_w - 1, (lx1 + lx2) // 2))
+                            my = max(0, min(img_h - 1, (ly1 + ly2) // 2))
+                            px_c = arr_rgb[my, mx]
+                            stroke_hex = rgb_tuple_to_hex((int(px_c[0]), int(px_c[1]), int(px_c[2])))
+                            if not is_near_white(stroke_hex, threshold=230):
+                                vec_lines.append(
+                                    f'<line x1="{lx1 * sx:.2f}" y1="{ly1 * sy:.2f}" '
+                                    f'x2="{lx2 * sx:.2f}" y2="{ly2 * sy:.2f}" '
+                                    f'stroke="{stroke_hex}" stroke-width="0.9"/>'
+                                )
+                if vec_lines:
+                    svg_parts.append('  <g id="Vector_Boxes_and_Lines">')
+                    for vl in vec_lines:
+                        svg_parts.append(f"    {vl}")
+                    svg_parts.append("  </g>")
+            except Exception:
+                pass
     else:
-        # True OpenCV bitmap-to-vector path tracing for CorelDRAW editing
+        # Pure high-detail OpenCV bitmap-to-vector path tracing (ocr mode)
         bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
         if np.any(text_mask):
-            bgr = cv2.inpaint(bgr, text_mask, 3, cv2.INPAINT_TELEA)
+            bgr = cv2.inpaint(bgr, text_mask, 2, cv2.INPAINT_TELEA)
 
-        # Downscale for crisp fast tracing (max 900px)
-        trace_scale = min(1.0, 900.0 / max(img_w, img_h))
+        trace_scale = min(1.0, 1100.0 / max(img_w, img_h))
         tw = max(16, int(round(img_w * trace_scale)))
         th = max(16, int(round(img_h * trace_scale)))
         small = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
-        small = cv2.bilateralFilter(small, 5, 45, 45)
         small_rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
 
-        # K-means color quantization (up to 10 distinct colors)
         Z = small_rgb.reshape((-1, 3)).astype(np.float32)
-        k = min(10, max(2, len(np.unique(Z // 32, axis=0))))
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 1.5)
+        k = min(20, max(2, len(np.unique(Z // 24, axis=0))))
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 14, 1.2)
         _, labels, centers = cv2.kmeans(Z, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
         labels_2d = labels.reshape((th, tw))
         centers_u8 = np.clip(centers, 0, 255).astype(np.uint8)
 
-        # Sort clusters from largest area to smallest so large shapes stay behind details
         counts = np.bincount(labels.flatten(), minlength=k)
         cluster_order = np.argsort(-counts)
 
-        # Coordinate scale from traced space -> PDF points
         vx = page_w / tw
         vy = page_h / th
-        min_area = max(16.0, (tw * th) * 0.00025)
+        min_area = 4.0
 
         vector_paths: List[str] = []
         bg_arr = np.array(bg_rgb, dtype=np.int16)
 
         for cid in cluster_order:
             c_rgb = centers_u8[cid]
-            # Skip near-identical background color cluster when preserve_background already drew it
-            if options.preserve_background and np.linalg.norm(c_rgb.astype(np.int16) - bg_arr) < 18.0:
+            if options.preserve_background and np.linalg.norm(c_rgb.astype(np.int16) - bg_arr) < 12.0:
                 continue
             mask = (labels_2d == cid).astype(np.uint8) * 255
-            # Smooth small speckles
-            kernel = np.ones((3, 3), np.uint8)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
             contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
             if not contours or hierarchy is None:
                 continue
@@ -795,7 +850,7 @@ def _raster_page_to_editable_svg(
                 area = abs(cv2.contourArea(cnt))
                 if area < min_area:
                     continue
-                eps = max(0.8, 0.004 * cv2.arcLength(cnt, True))
+                eps = max(0.45, 0.0025 * cv2.arcLength(cnt, True))
                 approx = cv2.approxPolyDP(cnt, eps, True)
                 if len(approx) < 3:
                     continue
@@ -812,7 +867,7 @@ def _raster_page_to_editable_svg(
                 )
 
         if vector_paths:
-            svg_parts.append(f'  <g id="Vector_Shapes">')
+            svg_parts.append('  <g id="Vector_Shapes">')
             for vp in vector_paths:
                 svg_parts.append(f"    {vp}")
             svg_parts.append("  </g>")
