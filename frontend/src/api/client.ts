@@ -9,6 +9,8 @@ import type {
   HistoryResponse,
   InspectResponse,
   JobStatusResponse,
+  OpenInAppResponse,
+  OpenTargetsResponse,
   SystemFontsResponse,
 } from '../types/api'
 
@@ -109,9 +111,19 @@ export function deleteHistoryItem(jobId: string): Promise<{ deleted?: boolean; s
   })
 }
 
-export function openJobInCorelDraw(jobId: string): Promise<{ launched: boolean; path: string }> {
-  return requestJson<{ launched: boolean; path: string }>(
-    `/api/jobs/${encodeURIComponent(jobId)}/open-in-coreldraw`,
-    { method: 'POST' },
+export function fetchOpenTargets(jobId: string): Promise<OpenTargetsResponse> {
+  return requestJson<OpenTargetsResponse>(
+    `/api/jobs/${encodeURIComponent(jobId)}/open-targets`,
+  )
+}
+
+export function openJobInApp(jobId: string, appId: string): Promise<OpenInAppResponse> {
+  return requestJson<OpenInAppResponse>(
+    `/api/jobs/${encodeURIComponent(jobId)}/open-in`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ app_id: appId }),
+    },
   )
 }

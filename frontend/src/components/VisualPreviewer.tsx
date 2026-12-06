@@ -1,23 +1,29 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns2,
   Download,
   ExternalLink,
+  FolderCheck,
+  Globe,
   Link2,
   Link2Off,
   Loader2,
+  Monitor,
   RotateCcw,
   Sliders,
   Sparkles,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { getJobDownloadUrl, openJobInCorelDraw, resolveApiUrl } from '../api/client'
+import { fetchOpenTargets, getJobDownloadUrl, openJobInApp, resolveApiUrl } from '../api/client'
 import { formatDurationMs } from '../constants/formats'
-import type { JobStatusResponse } from '../types/api'
+import type { JobStatusResponse, OpenTargetItem } from '../types/api'
 
 const ZOOM_LEVELS = [50, 75, 100, 125, 150, 200] as const
 
@@ -26,6 +32,176 @@ interface VisualPreviewerProps {
   fallbackOriginalPreviews?: string[]
   sourceFilename?: string
   onConvertAnother: () => void
+}
+
+interface LaunchFeedback {
+  kind: 'success' | 'error'
+  text: string
+  savedPath?: string | null
+  url?: string | null
+}
+
+function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
+  const e = ext.toLowerCase().replace(/^\./, '')
+  const isVector = ['svg', 'cdr', 'cdt', 'cmx', 'pdf'].includes(e)
+  const isRaster = ['psd', 'psb', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff'].includes(e)
+  const isWordDoc = ['docx', 'doc', 'odt', 'rtf', 'txt', 'md', 'html'].includes(e)
+  const isSlides = ['pptx', 'ppt', 'ppsx', 'pps', 'potx', 'pptm', 'odp'].includes(e)
+
+  return [
+    {
+      id: 'coreldraw',
+      name: 'CorelDRAW',
+      mode: 'offline',
+      installed: false,
+      recommended: isVector,
+      description: 'Vector illustration & page layout',
+      formats: ['svg', 'cdr', 'pdf', 'psd'],
+    },
+    {
+      id: 'photoshop',
+      name: 'Adobe Photoshop',
+      mode: 'offline',
+      installed: false,
+      recommended: isRaster,
+      description: 'Raster & layered PSD editing',
+      formats: ['psd', 'psb', 'png', 'jpg', 'svg', 'pdf'],
+    },
+    {
+      id: 'word',
+      name: 'Microsoft Word',
+      mode: 'offline',
+      installed: false,
+      recommended: isWordDoc,
+      description: 'Rich text & document layout',
+      formats: ['docx', 'doc', 'odt', 'rtf', 'pdf', 'html', 'txt'],
+    },
+    {
+      id: 'powerpoint',
+      name: 'Microsoft PowerPoint',
+      mode: 'offline',
+      installed: false,
+      recommended: isSlides,
+      description: 'Slide deck editing',
+      formats: ['pptx', 'ppt', 'ppsx', 'odp', 'pdf'],
+    },
+    {
+      id: 'libreoffice',
+      name: 'LibreOffice',
+      mode: 'offline',
+      installed: false,
+      recommended: false,
+      description: 'Open-source office suite',
+      formats: ['odt', 'docx', 'rtf', 'pptx', 'pdf', 'svg'],
+    },
+    {
+      id: 'inkscape',
+      name: 'Inkscape',
+      mode: 'offline',
+      installed: false,
+      recommended: e === 'svg',
+      description: 'Open-source SVG vector editor',
+      formats: ['svg', 'pdf'],
+    },
+    {
+      id: 'gimp',
+      name: 'GIMP',
+      mode: 'offline',
+      installed: false,
+      recommended: false,
+      description: 'Open-source raster & PSD editor',
+      formats: ['psd', 'png', 'jpg', 'pdf', 'svg'],
+    },
+    {
+      id: 'system_default',
+      name: 'Default Windows App',
+      mode: 'offline',
+      installed: true,
+      recommended: false,
+      description: 'Open with default OS handler',
+      formats: ['*'],
+    },
+    {
+      id: 'vectorpea',
+      name: 'Vectorpea',
+      mode: 'online',
+      installed: true,
+      recommended: isVector,
+      description: 'Browser vector editor (SVG, PDF, CDR, AI)',
+      url: 'https://www.vectorpea.com/',
+      formats: ['svg', 'pdf', 'cdr'],
+    },
+    {
+      id: 'photopea',
+      name: 'Photopea',
+      mode: 'online',
+      installed: true,
+      recommended: isRaster || e === 'svg',
+      description: 'Browser PSD, SVG & PDF editor',
+      url: 'https://www.photopea.com/',
+      formats: ['psd', 'psb', 'svg', 'pdf', 'png', 'jpg'],
+    },
+    {
+      id: 'boxy_svg',
+      name: 'Boxy SVG',
+      mode: 'online',
+      installed: true,
+      recommended: e === 'svg',
+      description: 'Clean web SVG graphics editor',
+      url: 'https://boxy-svg.com/app',
+      formats: ['svg'],
+    },
+    {
+      id: 'canva',
+      name: 'Canva',
+      mode: 'online',
+      installed: true,
+      recommended: false,
+      description: 'Import PDF, SVG, PPTX or DOCX designs',
+      url: 'https://www.canva.com/',
+      formats: ['pdf', 'svg', 'pptx', 'docx', 'png', 'jpg'],
+    },
+    {
+      id: 'figma',
+      name: 'Figma',
+      mode: 'online',
+      installed: true,
+      recommended: e === 'svg',
+      description: 'Collaborative SVG & UI design canvas',
+      url: 'https://www.figma.com/',
+      formats: ['svg', 'png', 'jpg', 'pdf'],
+    },
+    {
+      id: 'google_docs',
+      name: 'Google Docs',
+      mode: 'online',
+      installed: true,
+      recommended: isWordDoc,
+      description: 'Online collaborative document editor',
+      url: 'https://docs.google.com/document/',
+      formats: ['docx', 'doc', 'odt', 'rtf', 'txt', 'html'],
+    },
+    {
+      id: 'google_slides',
+      name: 'Google Slides',
+      mode: 'online',
+      installed: true,
+      recommended: isSlides,
+      description: 'Online presentation editor',
+      url: 'https://docs.google.com/presentation/',
+      formats: ['pptx', 'ppt', 'odp'],
+    },
+    {
+      id: 'office_online',
+      name: 'Microsoft 365 Online',
+      mode: 'online',
+      installed: true,
+      recommended: isWordDoc || isSlides,
+      description: 'Word & PowerPoint on the web',
+      url: 'https://www.office.com/',
+      formats: ['docx', 'pptx', 'xlsx', 'pdf'],
+    },
+  ]
 }
 
 export function VisualPreviewer({
@@ -40,13 +216,72 @@ export function VisualPreviewer({
   const [pageIdx, setPageIdx] = useState(0)
   const [sliderPos, setSliderPos] = useState(50)
   const [showWarnings, setShowWarnings] = useState(false)
-  const [openingCorel, setOpeningCorel] = useState(false)
-  const [corelMsg, setCorelMsg] = useState<string | null>(null)
+
+  const [openMenuOpen, setOpenMenuOpen] = useState(false)
+  const [openTargets, setOpenTargets] = useState<OpenTargetItem[] | null>(null)
+  const [launchingAppId, setLaunchingAppId] = useState<string | null>(null)
+  const [launchFeedback, setLaunchFeedback] = useState<LaunchFeedback | null>(null)
 
   const leftPaneRef = useRef<HTMLDivElement | null>(null)
   const rightPaneRef = useRef<HTMLDivElement | null>(null)
   const isSyncingRef = useRef(false)
   const overlayRef = useRef<HTMLDivElement | null>(null)
+  const openMenuRef = useRef<HTMLDivElement | null>(null)
+
+  const outExt = (job.output_filename || job.target_format || '').split('.').pop()?.toLowerCase() || ''
+
+  // Fetch available offline & online editors for the converted file format
+  useEffect(() => {
+    let active = true
+    fetchOpenTargets(job.job_id)
+      .then((res) => {
+        if (!active) return
+        if (Array.isArray(res.targets) && res.targets.length > 0) {
+          setOpenTargets(res.targets)
+        }
+      })
+      .catch(() => {
+        // Fallback targets remain active automatically
+      })
+    return () => {
+      active = false
+    }
+  }, [job.job_id])
+
+  // Close Open/Edit dropdown on outside click or Escape
+  useEffect(() => {
+    if (!openMenuOpen) return
+    const handleMouseDown = (e: MouseEvent) => {
+      if (openMenuRef.current && !openMenuRef.current.contains(e.target as Node)) {
+        setOpenMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenMenuOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handleMouseDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [openMenuOpen])
+
+  const effectiveTargets = useMemo(
+    () => (openTargets && openTargets.length > 0 ? openTargets : getFallbackOpenTargets(outExt)),
+    [openTargets, outExt],
+  )
+
+  const offlineTargets = useMemo(
+    () => effectiveTargets.filter((t) => t.mode === 'offline'),
+    [effectiveTargets],
+  )
+  const onlineTargets = useMemo(
+    () => effectiveTargets.filter((t) => t.mode === 'online'),
+    [effectiveTargets],
+  )
 
   const originalPages =
     job.original_previews && job.original_previews.length > 0
@@ -92,32 +327,66 @@ export function VisualPreviewer({
     setSliderPos(Math.max(2, Math.min(98, pct)))
   }
 
+  const handleSelectOpenTarget = async (item: OpenTargetItem) => {
+    if (item.mode === 'offline' && !item.installed) return
+    setLaunchingAppId(item.id)
+    setLaunchFeedback(null)
+
+    try {
+      const res = await openJobInApp(job.job_id, item.id)
+      setOpenMenuOpen(false)
+
+      if (res.mode === 'online' && res.url) {
+        window.open(res.url, '_blank', 'noopener,noreferrer')
+        setLaunchFeedback({
+          kind: 'success',
+          text:
+            res.message ||
+            `Opened ${item.name} in a new tab. Drag or upload your file from Downloads into the editor.`,
+          savedPath: res.saved_path,
+          url: res.url,
+        })
+      } else {
+        const extraHint =
+          item.id === 'coreldraw'
+            ? ' Press Ctrl+U (Ungroup All) inside CorelDRAW to edit individual elements.'
+            : ''
+        setLaunchFeedback({
+          kind: 'success',
+          text: (res.message || `Launched in ${item.name}.`) + extraHint,
+          savedPath: res.saved_path || res.path,
+        })
+      }
+    } catch (err) {
+      setOpenMenuOpen(false)
+      if (item.mode === 'online' && item.url) {
+        window.open(item.url, '_blank', 'noopener,noreferrer')
+        setLaunchFeedback({
+          kind: 'success',
+          text: `Opened ${item.name} in a new tab. Use "Download Converted File" to upload your file into the editor.`,
+          url: item.url,
+        })
+      } else {
+        setLaunchFeedback({
+          kind: 'error',
+          text: err instanceof Error ? err.message : `Unable to open in ${item.name}.`,
+        })
+      }
+    } finally {
+      setLaunchingAppId(null)
+    }
+  }
+
   const fidelityScore = job.fidelity_score
   const isHighFidelity = fidelityScore !== null && fidelityScore !== undefined && fidelityScore >= 85
   const warnings = job.warnings || []
   const downloadHref = getJobDownloadUrl(job.job_id, job.download_url)
-  const outExt = (job.output_filename || '').split('.').pop()?.toLowerCase() || ''
-  const canOpenInCorel = ['svg', 'cdr', 'pdf', 'psd'].includes(outExt)
-
-  const handleOpenInCorel = async () => {
-    setOpeningCorel(true)
-    setCorelMsg(null)
-    try {
-      await openJobInCorelDraw(job.job_id)
-      setCorelMsg('Launched in CorelDRAW — press Ctrl+U (Ungroup All) inside CorelDRAW to edit individual elements.')
-    } catch (err) {
-      setCorelMsg(err instanceof Error ? err.message : 'Unable to launch CorelDRAW.')
-    } finally {
-      setOpeningCorel(false)
-    }
-  }
-
   const zoomIdx = ZOOM_LEVELS.indexOf(zoom as (typeof ZOOM_LEVELS)[number])
 
   return (
-    <div className="rounded-xl border border-dm-border bg-dm-card overflow-hidden flex flex-col">
+    <div className="rounded-xl border border-dm-border bg-dm-card flex flex-col">
       {/* Top Result Banner */}
-      <div className="px-4 py-3 border-b border-dm-border bg-dm-subtle flex flex-wrap items-center justify-between gap-3">
+      <div className="px-4 py-3 border-b border-dm-border bg-dm-subtle rounded-t-xl flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
           {/* Fidelity Score Pill */}
           {fidelityScore !== null && fidelityScore !== undefined ? (
@@ -187,17 +456,137 @@ export function VisualPreviewer({
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Convert Another</span>
           </button>
-          {canOpenInCorel && (
+
+          {/* Multi-platform "Open / Edit In ▾" Dropdown */}
+          <div ref={openMenuRef} className="relative">
             <button
               type="button"
-              disabled={openingCorel}
-              onClick={() => void handleOpenInCorel()}
+              aria-haspopup="menu"
+              aria-expanded={openMenuOpen}
+              disabled={launchingAppId !== null}
+              onClick={() => setOpenMenuOpen((prev) => !prev)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dm-accent/40 bg-dm-tint hover:bg-dm-accent hover:text-white text-dm-accent text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
             >
-              {openingCorel ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
-              <span>{openingCorel ? 'Opening CorelDRAW...' : 'Open in CorelDRAW'}</span>
+              {launchingAppId !== null ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ExternalLink className="w-3.5 h-3.5" />
+              )}
+              <span>{launchingAppId ? 'Opening...' : 'Open / Edit In'}</span>
+              <ChevronDown
+                className={`w-3.5 h-3.5 transition-transform ${openMenuOpen ? 'rotate-180' : ''}`}
+              />
             </button>
-          )}
+
+            {openMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 top-full mt-1.5 z-40 w-80 sm:w-96 max-h-[420px] overflow-y-auto rounded-xl border border-dm-border bg-dm-card shadow-xl p-2 space-y-2"
+              >
+                {/* Section 1: Offline Desktop Apps */}
+                <div>
+                  <div className="px-2.5 py-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-dm-secondary">
+                    <Monitor className="w-3 h-3" />
+                    <span>Offline Desktop Apps</span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {offlineTargets.map((item) => {
+                      const disabled = !item.installed || launchingAppId === item.id
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          disabled={disabled}
+                          onClick={() => void handleSelectOpenTarget(item)}
+                          className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors ${
+                            item.installed
+                              ? 'hover:bg-dm-tint/70 text-dm-text cursor-pointer'
+                              : 'opacity-50 text-dm-secondary cursor-not-allowed'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold">{item.name}</span>
+                              {item.recommended && item.installed && (
+                                <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-dm-tint text-dm-accent">
+                                  Recommended
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-dm-secondary truncate mt-0.5">
+                              {item.description}
+                            </div>
+                          </div>
+
+                          <div className="shrink-0 mt-0.5">
+                            {launchingAppId === item.id ? (
+                              <Loader2 className="w-3.5 h-3.5 text-dm-accent animate-spin" />
+                            ) : item.installed ? (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-dm-success/15 text-dm-success">
+                                <CheckCircle2 className="w-2.5 h-2.5" />
+                                Installed
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-dm-canvas border border-dm-border text-dm-secondary">
+                                Not Installed
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="border-t border-dm-border" />
+
+                {/* Section 2: Online Real-Time Editors */}
+                <div>
+                  <div className="px-2.5 py-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-dm-secondary">
+                    <Globe className="w-3 h-3" />
+                    <span>Online Real-Time Editors</span>
+                  </div>
+                  <div className="space-y-0.5">
+                    {onlineTargets.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="menuitem"
+                        disabled={launchingAppId === item.id}
+                        onClick={() => void handleSelectOpenTarget(item)}
+                        className="w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 hover:bg-dm-tint/70 text-dm-text transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-semibold">{item.name}</span>
+                            {item.recommended && (
+                              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-dm-tint text-dm-accent">
+                                Recommended
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-dm-secondary truncate mt-0.5">
+                            {item.description}
+                          </div>
+                        </div>
+
+                        <span className="shrink-0 mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-dm-tint text-dm-accent border border-dm-accent/25">
+                          {launchingAppId === item.id ? (
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          ) : (
+                            <ExternalLink className="w-2.5 h-2.5" />
+                          )}
+                          <span>Online</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
           <a
             href={downloadHref}
             download={job.output_filename || undefined}
@@ -209,9 +598,38 @@ export function VisualPreviewer({
         </div>
       </div>
 
-      {corelMsg && (
-        <div className="px-4 py-2 border-b border-dm-border bg-dm-subtle text-[11px] text-dm-text">
-          {corelMsg}
+      {/* Launch Confirmation / Error Banner */}
+      {launchFeedback && (
+        <div
+          className={`px-4 py-2.5 border-b border-dm-border flex items-start justify-between gap-3 text-xs ${
+            launchFeedback.kind === 'error'
+              ? 'bg-dm-error/10 text-dm-error'
+              : 'bg-dm-success/10 text-dm-text'
+          }`}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <FolderCheck
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                launchFeedback.kind === 'error' ? 'text-dm-error' : 'text-dm-success'
+              }`}
+            />
+            <div className="space-y-0.5 min-w-0">
+              <div className="font-medium">{launchFeedback.text}</div>
+              {launchFeedback.savedPath && (
+                <div className="font-mono-metric text-[11px] text-dm-secondary break-all">
+                  Saved ready to upload/drop: {launchFeedback.savedPath}
+                </div>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLaunchFeedback(null)}
+            className="p-0.5 rounded text-dm-secondary hover:text-dm-text cursor-pointer shrink-0"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
 
@@ -219,7 +637,12 @@ export function VisualPreviewer({
         <div className="px-4 py-2 border-b border-dm-border bg-dm-tint/50 text-[11px] text-dm-text flex items-center gap-2">
           <Sparkles className="w-3.5 h-3.5 text-dm-accent shrink-0" />
           <span>
-            <strong>Why does Windows show a Firefox/Browser icon?</strong> Windows gives <span className="font-mono-metric">.svg</span> files your default browser&apos;s icon, even though it is a full vector graphics file. Click <strong>Open in CorelDRAW</strong> above, or drag the downloaded <span className="font-mono-metric">.svg</span> directly into an open CorelDRAW workspace (or <em>Right-click → Open with → CorelDRAW</em>) and press <span className="font-mono-metric font-semibold">Ctrl+U</span> (<em>Ungroup All</em>) to edit layers.
+            <strong>Why does Windows show a browser icon for .svg?</strong> Windows uses your default
+            browser icon for <span className="font-mono-metric">.svg</span> files even though it is
+            a full vector graphics file. Use <strong>Open / Edit In</strong> above for CorelDRAW,
+            Inkscape, Vectorpea, or Photopea — or press{' '}
+            <span className="font-mono-metric font-semibold">Ctrl+U</span> (<em>Ungroup All</em>)
+            in CorelDRAW to edit layers.
           </span>
         </div>
       )}
@@ -333,7 +756,7 @@ export function VisualPreviewer({
 
       {/* Preview Viewport */}
       {viewMode === 'side-by-side' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-dm-border bg-dm-canvas">
+        <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-dm-border bg-dm-canvas rounded-b-xl overflow-hidden">
           {/* Original Pane */}
           <div className="flex flex-col min-w-0">
             <div className="px-3.5 py-2 border-b border-dm-border bg-dm-subtle flex items-center justify-between text-xs">
@@ -388,7 +811,7 @@ export function VisualPreviewer({
         </div>
       ) : (
         /* Interactive Overlay Compare Slider Mode */
-        <div className="bg-dm-canvas p-5 flex flex-col items-center gap-3">
+        <div className="bg-dm-canvas p-5 flex flex-col items-center gap-3 rounded-b-xl overflow-hidden">
           <div className="w-full max-w-3xl flex items-center justify-between text-xs text-dm-secondary">
             <span>
               Left: <strong className="text-dm-text">Original</strong>

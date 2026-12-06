@@ -639,3 +639,120 @@ def test_jpeg_and_image_upload_to_pdf_svg_vector_and_docx(tmp_path: Path):
     out_docx = tmp_path / "flyer.docx"
     convert_doc_to_doc(src_jpg, out_docx, "docx", mode="ocr", options=ConversionOptions(preserve_background=True, auto_ocr=True))
     assert out_docx.exists() and out_docx.stat().st_size > 0
+
+
+def test_vector_tracer_outline_shadow_serif_and_spaces(tmp_path: Path):
+    """Verify outline+shadow detection, serif classification, cap-height sizing, and bracketed space restoration."""
+    from PIL import Image, ImageDraw, ImageFont
+    from app.converters.vector_tracer import decompose_raster_to_editable_svg, restore_ocr_spaces
+
+    assert restore_ocr_spaces("[FULLNAMEOFAPPLICANT]") == "[FULL NAME OF APPLICANT]"
+    assert restore_ocr_spaces("LAGOSSTATEGOVERNMENT") == "LAGOS STATE GOVERNMENT"
+
+    img = Image.new("RGB", (900, 420), (252, 250, 240))
+    draw = ImageDraw.Draw(img)
+    font_serif = None
+    for cand in (r"C:\Windows\Fonts\georgiab.ttf", r"C:\Windows\Fonts\timesbd.ttf", r"C:\Windows\Fonts\arialbd.ttf"):
+        if Path(cand).exists():
+            font_serif = ImageFont.truetype(cand, 54)
+            font_sub = ImageFont.truetype(cand, 26)
+            break
+    if font_serif is None:
+        font_serif = ImageFont.load_default()
+        font_sub = font_serif
+
+    # Simulate outlined + drop-shadowed title: "CERTIFICATE OF ORIGIN"
+    title = "CERTIFICATE OF ORIGIN"
+    # Drop shadow (+3, +3)
+    draw.text((63, 73), title, fill=(140, 130, 110), font=font_serif)
+    # Gold outline stroke
+    for dx in (-2, -1, 0, 1, 2):
+        for dy in (-2, -1, 0, 1, 2):
+            if dx or dy:
+                draw.text((60 + dx, 70 + dy), title, fill=(217, 155, 38), font=font_serif)
+    # Crimson fill
+    draw.text((60, 70), title, fill=(175, 28, 28), font=font_serif)
+    draw.text((220, 170), "This is to certify that", fill=(25, 25, 25), font=font_sub)
+
+    svg = decompose_raster_to_editable_svg(img, page_w=595.0, page_h=280.0, mode="flow")
+    assert "<g" not in svg
+    assert "Georgia" in svg or "Times New Roman" in svg
+    # Should emit outline stroke text and/or shadow text underneath fill text
+    assert 'stroke="#' in svg
+    assert 'fill-opacity="0.22"' in svg or 'stroke-linejoin="round"' in svg
+
+
+def test_open_targets_and_open_in_endpoints(tmp_path: Path, monkeypatch):
+    """Test GET /api/jobs/{id}/open-targets and POST /api/jobs/{id}/open-in (online & offline)."""
+    client = TestClient(app)
+
+    # Create & convert a simple SVG/HTML/TXT job via API
+    src_md = tmp_path / "vector_brief.md"
+    src_md.write_text("# Open Targets Test\n\nTesting multi-platform open menu.", encoding="utf-8")
+    with open(src_md, "rb") as f:
+        r_insp = client.post("/api/inspect", files={"file": ("vector_brief.md", f, "text/markdown")})
+    assert r_insp.status_code == 200
+    file_id = r_insp.json()["file_id"]
+
+    r_conv = client.post("/api/convert", json={
+        "file_id": file_id,
+        "target_format": "html",
+        "mode": "flow",
+        "options": {"preserve_background": True},
+    })
+    assert r_conv.status_code == 200
+    job_id = r_conv.json()["job_id"]
+
+    for _ in range(40):
+        rj = client.get(f"/api/jobs/{job_id}")
+        if rj.json()["status"] in ("done", "error"):
+            break
+        time.sleep(0.15)
+    assert rj.json()["status"] == "done"
+
+    try:
+        r_targets = client.get(f"/api/jobs/{job_id}/open-targets")
+        assert r_targets.status_code == 200
+        payload = r_targets.json()
+        assert payload["ext"] == "html"
+        ids = {t["id"] for t in payload["targets"]}
+        for expected_id in (
+            "coreldraw", "photoshop", "word", "powerpoint", "libreoffice",
+            "inkscape", "gimp", "system_default",
+            "vectorpea", "photopea", "boxy_svg", "canva", "figma",
+            "google_docs", "google_slides", "office_online",
+        ):
+            assert expected_id in ids
+
+        # Test online target (redirect Path.home() to tmp_path so real Downloads stays clean)
+        fake_home = tmp_path / "fake_home"
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        r_online = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "google_docs"})
+        assert r_online.status_code == 200
+        on_data = r_online.json()
+        assert on_data["launched"] is True
+        assert on_data["mode"] == "online"
+        assert on_data["url"] == "https://docs.google.com/document/"
+        assert Path(on_data["saved_path"]).exists()
+
+        # Invalid app_id -> 400 (tested against real launch_offline_app)
+        r_bad = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "nonexistent_app"})
+        assert r_bad.status_code == 400
+
+        # Test offline target (mock launch_offline_app so no GUI window pops up)
+        launched_calls = []
+        monkeypatch.setattr(
+            "app.api.routes.launch_offline_app",
+            lambda fp, app_id: launched_calls.append((fp, app_id)) or "Mock Word",
+        )
+        r_offline = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "word"})
+        assert r_offline.status_code == 200
+        off_data = r_offline.json()
+        assert off_data["launched"] is True
+        assert off_data["mode"] == "offline"
+        assert Path(off_data["saved_path"]).exists()
+        assert launched_calls and launched_calls[0][1] == "word"
+    finally:
+        client.delete(f"/api/history/{job_id}")

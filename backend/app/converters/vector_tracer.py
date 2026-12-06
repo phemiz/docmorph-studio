@@ -16,7 +16,7 @@ from app.utils.fonts import is_near_white, resolve_font_name, rgb_tuple_to_hex
 
 # Compact high-frequency English & document vocabulary for splitting glued OCR tokens
 _COMMON_WORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "been", "being", "birth", "born", "by",
+    "a", "an", "and", "applicant", "are", "as", "at", "be", "been", "being", "birth", "born", "by",
     "certificate", "certify", "chairman", "citizenship", "community", "concessions",
     "confirmation", "consequently", "date", "day", "days", "details", "district",
     "document", "each", "entitled", "family", "father", "fathers", "federal", "for",
@@ -33,6 +33,7 @@ _COMMON_WORDS = {
     "require", "company", "limited", "invoice", "receipt", "total", "amount", "paid",
     "address", "phone", "email", "website", "approved", "school", "fees", "session",
     "term", "student", "class", "welcome", "report", "quarterly", "summary", "executive",
+    "morph", "vector", "studio",
 }
 
 
@@ -84,10 +85,11 @@ def restore_ocr_spaces(text: str) -> str:
     s = re.sub(r"\bB(?:o|c)(?:m|rr\.?)(?:o|c)n\b", "Born on", s, flags=re.I)
     s = re.sub(r"\bGove[rn]mment\b", "Government", s, flags=re.I)
 
-    # Space around brackets, colons, commas when missing
+    # Space around brackets, colons, commas, and possessive apostrophes when missing
     s = re.sub(r"([a-zA-Z0-9])(\[)", r"\1 \2", s)
     s = re.sub(r"(\])([a-zA-Z0-9])", r"\1 \2", s)
     s = re.sub(r"([,;:])([A-Za-z0-9\[])", r"\1 \2", s)
+    s = re.sub(r"('(?:s|S))([A-Za-z])", r"\1 \2", s)
     # CamelCase boundaries (e.g. andMother -> and Mother, isanIndigene -> isan Indigene)
     s = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)
 
@@ -95,7 +97,7 @@ def restore_ocr_spaces(text: str) -> str:
     def _split_bracketed(m):
         inner = m.group(1).strip()
         segs = []
-        for part in re.split(r"([/\s]+)", inner):
+        for part in re.split(r"([^A-Za-z]+)", inner):
             if part.isalpha():
                 segs.append(_segment_glued_word(part))
             else:
@@ -288,6 +290,14 @@ def decompose_raster_to_editable_svg(
                     if not np.any(ink_2d):
                         continue
 
+                    ink_ys, ink_xs = np.where(ink_2d > 0)
+                    if len(ink_ys) == 0:
+                        continue
+                    ink_y0, ink_y1 = int(ink_ys.min()), int(ink_ys.max())
+                    ink_x0, ink_x1 = int(ink_xs.min()), int(ink_xs.max())
+                    actual_ink_h = max(3, ink_y1 - ink_y0 + 1)
+                    actual_ink_w = max(3, ink_x1 - ink_x0 + 1)
+
                     k_px = max(3, min(13, int(round(bh * 0.18)) | 1))
                     ink_dilated = cv2.dilate(ink_2d, np.ones((k_px, k_px), np.uint8), iterations=1)
                     text_mask[y0 : y1 + 1, x0 : x1 + 1] = np.maximum(
@@ -309,49 +319,167 @@ def decompose_raster_to_editable_svg(
                             inpainted = cv2.inpaint(sub_bgr, sub_msk, max(2, int(bh * 0.10)), cv2.INPAINT_TELEA)
                             clean_rgb[py0 : py1 + 1, px0 : px1 + 1] = cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
 
-                    ink_pixels = crop[dists_2d > max(26.0, float(np.percentile(dists_2d, 88)))]
-                    if len(ink_pixels) > 0:
-                        ink_med = np.median(ink_pixels, axis=0).astype(int)
-                        ink_hex = rgb_tuple_to_hex((int(ink_med[0]), int(ink_med[1]), int(ink_med[2])))
+                    # Sample crisp ink fill color from high-contrast core pixels (not anti-aliased edge)
+                    high_contrast = crop[dists_2d > max(26.0, float(np.percentile(dists_2d, 85)))]
+                    erode_k = max(2, int(round(actual_ink_h * 0.10)))
+                    core_mask = cv2.erode(ink_2d, np.ones((erode_k, erode_k), np.uint8), iterations=1)
+                    rim_mask = cv2.subtract(ink_2d, core_mask)
+
+                    if len(high_contrast) > 0:
+                        fill_med = np.median(high_contrast, axis=0).astype(int)
+                    elif np.any(core_mask > 0):
+                        fill_med = np.median(crop[core_mask > 0], axis=0).astype(int)
                     else:
-                        ink_hex = "#0F172A"
+                        fill_med = np.array([15, 23, 42], dtype=int)
+                    fill_rgb = fill_med.astype(np.int16)
+                    ink_hex = rgb_tuple_to_hex((int(fill_med[0]), int(fill_med[1]), int(fill_med[2])))
 
-                    ink_ratio = float(np.count_nonzero(ink_2d)) / max(1, ch * cw)
-                    box_h_pt = max(5.5, bh * sy)
-                    font_size_pt = round(box_h_pt * 0.78, 2)
-                    is_bold = ink_ratio >= 0.24 or (txt_clean.isupper() and box_h_pt >= 11.0)
-                    avg_char_w = bw / max(1, len(txt_clean))
-                    target_w_pt = bw * sx
-                    est_wide = font_size_pt * max(1, len(txt_clean)) * (0.58 if is_bold else 0.52)
+                    # Detect genuine colored outline on rim_mask (ignore simple anti-aliasing along fill<->bg line)
+                    rim_hex: Optional[str] = None
+                    if actual_ink_h >= 16 and np.count_nonzero(core_mask) >= 24 and np.count_nonzero(rim_mask) >= 16:
+                        rim_pixels = crop[rim_mask > 0].astype(np.float32)
+                        f_vec = fill_rgb.astype(np.float32)
+                        b_vec = local_bg.astype(np.float32)
+                        d_fill = np.linalg.norm(rim_pixels - f_vec, axis=1)
+                        d_bg = np.linalg.norm(rim_pixels - b_vec, axis=1)
+                        distinct_mask = (d_fill > 36.0) & (d_bg > 36.0)
+                        if np.count_nonzero(distinct_mask) >= max(12, int(len(rim_pixels) * 0.16)):
+                            rim_med = np.median(rim_pixels[distinct_mask], axis=0).astype(np.float32)
+                            dist_to_fill = float(np.linalg.norm(rim_med - f_vec))
+                            dist_to_bg = float(np.linalg.norm(rim_med - b_vec))
+                            seg = b_vec - f_vec
+                            seg_len_sq = float(np.dot(seg, seg))
+                            if seg_len_sq > 1.0:
+                                t_proj = max(0.0, min(1.0, float(np.dot(rim_med - f_vec, seg) / seg_len_sq)))
+                                proj_pt = f_vec + t_proj * seg
+                                perp_dist = float(np.linalg.norm(rim_med - proj_pt))
+                            else:
+                                perp_dist = dist_to_fill
+                            if dist_to_fill > 36.0 and dist_to_bg > 38.0 and perp_dist > 16.0:
+                                rim_hex = rgb_tuple_to_hex((int(round(rim_med[0])), int(round(rim_med[1])), int(round(rim_med[2]))))
 
-                    if avg_char_w < bh * 0.42 or est_wide > target_w_pt * 1.12:
+                    # Detect drop shadow pixels shifted (+2..+5, +2..+5) from ink_2d
+                    has_shadow = False
+                    if actual_ink_h >= 14 and ch > 8 and cw > 8:
+                        bg_lum = 0.299 * float(local_bg[0]) + 0.587 * float(local_bg[1]) + 0.114 * float(local_bg[2])
+                        shifted = np.zeros_like(ink_2d)
+                        for off in (2, 3, 4):
+                            if off < ch and off < cw:
+                                shifted[off:, off:] = np.maximum(shifted[off:, off:], ink_2d[:-off, :-off])
+                        shadow_zone = (shifted > 0) & (ink_2d == 0)
+                        if np.count_nonzero(shadow_zone) >= 16:
+                            sz_pixels = crop[shadow_zone].astype(np.float32)
+                            sz_lums = 0.299 * sz_pixels[:, 0] + 0.587 * sz_pixels[:, 1] + 0.114 * sz_pixels[:, 2]
+                            darker_frac = float(np.mean((bg_lum - sz_lums) > 22.0))
+                            if darker_frac >= 0.35:
+                                has_shadow = True
+
+                    # Tight ink-bounds metrics & cap-height font size
+                    ink_crop = ink_2d[ink_y0 : ink_y1 + 1, ink_x0 : ink_x1 + 1]
+                    core_ink_2d = (dists_2d[ink_y0 : ink_y1 + 1, ink_x0 : ink_x1 + 1] > max(28.0, float(np.percentile(dists_2d, 70))))
+                    ink_ratio = float(np.count_nonzero(core_ink_2d)) / max(1, actual_ink_h * actual_ink_w)
+                    has_lower = any(c.islower() for c in txt_clean)
+                    is_upper_line = txt_clean.isupper() or (not has_lower)
+                    has_descender = (not is_upper_line) and any(c in "gjpqy" for c in txt_clean)
+
+                    if is_upper_line:
+                        cap_font_size_pt = actual_ink_h * sy * 1.32
+                    elif has_descender:
+                        cap_font_size_pt = actual_ink_h * sy * 1.02
+                    else:
+                        cap_font_size_pt = actual_ink_h * sy * 1.12
+                    cap_font_size_pt = max(5.5, cap_font_size_pt)
+                    font_size_pt = round(cap_font_size_pt, 2)
+
+                    # Classify serif vs display heavy sans vs condensed vs sans
+                    is_bold = (ink_ratio >= 0.32) or (is_upper_line and actual_ink_h * sy >= 14.0) or ("[" in txt_clean)
+                    avg_char_w = actual_ink_w / max(1, len(txt_clean))
+                    target_w_pt = actual_ink_w * sx
+
+                    low_txt = txt_clean.lower()
+                    serif_phrase = (
+                        any(ph in low_txt for ph in ("certificate of", "this is to certify", "of origin", "hereby certify", "in witness"))
+                        and "certificate no" not in low_txt
+                    )
+                    high_contrast_serif = False
+                    if actual_ink_h >= 14 and not serif_phrase:
+                        h_open = cv2.morphologyEx(ink_crop, cv2.MORPH_OPEN, np.ones((1, max(3, actual_ink_h // 6)), np.uint8))
+                        v_open = cv2.morphologyEx(ink_crop, cv2.MORPH_OPEN, np.ones((max(3, actual_ink_h // 6), 1), np.uint8))
+                        h_cnt = float(np.count_nonzero(h_open))
+                        v_cnt = float(np.count_nonzero(v_open))
+                        if v_cnt > 10 and (h_cnt / max(1.0, v_cnt)) < 0.42 and rim_hex is not None:
+                            high_contrast_serif = True
+
+                    is_serif = serif_phrase or high_contrast_serif or (rim_hex is not None and is_upper_line)
+                    is_heavy_display = (not is_serif) and is_upper_line and (ink_ratio >= 0.34) and (cap_font_size_pt >= 18.0)
+                    est_wide = font_size_pt * max(1, len(txt_clean)) * (0.58 if is_bold else 0.51)
+                    is_condensed = (not is_serif) and (not is_heavy_display) and (
+                        avg_char_w < actual_ink_h * 0.44 or est_wide > target_w_pt * 1.10
+                    )
+
+                    upper_frac = sum(1 for c in txt_clean if c.isupper()) / max(1, sum(1 for c in txt_clean if c.isalpha()))
+                    if is_serif:
+                        font_fam = resolve_font_name("Georgia", options.font_overrides)
+                        font_stack = f"'{html_lib.escape(font_fam)}', Georgia, 'Times New Roman', serif"
+                        est_char_factor = 0.58 if is_bold else 0.50
+                    elif is_heavy_display:
+                        font_fam = resolve_font_name("Arial Black", options.font_overrides)
+                        font_stack = f"'{html_lib.escape(font_fam)}', 'Arial Black', Impact, Arial, sans-serif"
+                        est_char_factor = 0.64
+                    elif is_condensed:
                         font_fam = resolve_font_name("Arial Narrow", options.font_overrides)
-                        font_stack = f"{html_lib.escape(font_fam)}, Arial Narrow, Arial, sans-serif"
-                        est_char_factor = 0.46 if is_bold else 0.42
+                        font_stack = f"'{html_lib.escape(font_fam)}', 'Arial Narrow', Arial, sans-serif"
+                        est_char_factor = (0.52 if upper_frac > 0.35 else 0.48) if is_bold else 0.44
                     else:
                         font_fam = resolve_font_name("Arial", options.font_overrides)
                         font_stack = f"{html_lib.escape(font_fam)}, Arial, sans-serif"
-                        est_char_factor = 0.57 if is_bold else 0.52
+                        est_char_factor = (0.60 if upper_frac > 0.45 else 0.56) if is_bold else 0.50
 
-                    # Fit font_size_pt cleanly inside original box width so text never clips border
+                    # Keep uppercase display lines >= 0.88x cap height; fit long mixed-case body lines cleanly inside box width
                     est_w_pt = font_size_pt * max(1, len(txt_clean)) * est_char_factor
-                    if target_w_pt > 12 and est_w_pt > target_w_pt * 1.04:
-                        font_size_pt = round(max(4.5, font_size_pt * (target_w_pt / est_w_pt)), 2)
+                    min_ratio = 0.88 if (is_upper_line and len(txt_clean) <= 28) else (0.60 if len(txt_clean) > 35 else 0.72)
+                    min_allowed_pt = max(4.5, cap_font_size_pt * min_ratio)
+                    if target_w_pt > 12 and est_w_pt > target_w_pt * 1.02:
+                        scaled_pt = font_size_pt * (target_w_pt / est_w_pt)
+                        font_size_pt = round(max(min_allowed_pt, scaled_pt), 2)
                         est_w_pt = font_size_pt * max(1, len(txt_clean)) * est_char_factor
 
-                    tx = round(x0 * sx, 2)
-                    ty = round((y1 - bh * 0.16) * sy, 2)
+                    tx = round((x0 + ink_x0) * sx, 2)
+                    baseline_px = (y0 + ink_y1) - (actual_ink_h * 0.16 if has_descender else 0.0)
+                    ty = round(baseline_px * sy, 2)
+
                     ls_attr = ""
-                    if len(txt_clean) >= 4 and target_w_pt > est_w_pt * 1.12:
-                        ls_val = min(font_size_pt * 0.35, (target_w_pt - est_w_pt) / max(1, len(txt_clean) - 1))
-                        if ls_val >= 0.35:
-                            ls_attr = f' letter-spacing="{ls_val:.2f}"'
+                    if len(txt_clean) >= 4:
+                        if est_w_pt > target_w_pt * 1.02:
+                            ls_val = max(-font_size_pt * 0.06, (target_w_pt - est_w_pt) / max(1, len(txt_clean) - 1))
+                            if ls_val <= -0.15:
+                                ls_attr = f' letter-spacing="{ls_val:.2f}"'
+                        elif target_w_pt > est_w_pt * 1.08:
+                            ls_val = min(font_size_pt * 0.35, (target_w_pt - est_w_pt) / max(1, len(txt_clean) - 1))
+                            if ls_val >= 0.25:
+                                ls_attr = f' letter-spacing="{ls_val:.2f}"'
 
                     weight_attr = ' font-weight="bold"' if is_bold else ""
                     opacity_attr = ' fill-opacity="0"' if mode == "exact" else ""
+                    esc_txt = html_lib.escape(txt_clean)
+
+                    if mode != "exact":
+                        if has_shadow:
+                            text_elements.append(
+                                f'  <text x="{tx + 1.2:.2f}" y="{ty + 1.2:.2f}" font-family="{font_stack}"{weight_attr} '
+                                f'font-size="{font_size_pt}" fill="#000000" fill-opacity="0.22"{ls_attr}>{esc_txt}</text>'
+                            )
+                        if rim_hex:
+                            stroke_w = max(0.8, min(font_size_pt * 0.14, erode_k * sx * 1.8))
+                            text_elements.append(
+                                f'  <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr} '
+                                f'font-size="{font_size_pt}" fill="none" stroke="{rim_hex}" '
+                                f'stroke-width="{stroke_w:.2f}" stroke-linejoin="round"{ls_attr}>{esc_txt}</text>'
+                            )
+
                     text_elements.append(
                         f'  <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr} '
-                        f'font-size="{font_size_pt}" fill="{ink_hex}"{ls_attr}{opacity_attr}>{html_lib.escape(txt_clean)}</text>'
+                        f'font-size="{font_size_pt}" fill="{ink_hex}"{ls_attr}{opacity_attr}>{esc_txt}</text>'
                     )
         except Exception:
             pass

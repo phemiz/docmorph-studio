@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from app.config import (
     ALL_OUTPUT_FORMATS,
@@ -37,7 +38,13 @@ from app.models import (
     JobStatusResponse,
 )
 from app.utils.fonts import get_system_font_list
-from app.utils.office import get_engine_status, open_in_coreldraw
+from app.utils.office import (
+    get_engine_status,
+    get_online_target,
+    get_open_targets_for_ext,
+    launch_offline_app,
+    open_in_coreldraw,
+)
 
 router = APIRouter(prefix="/api")
 
@@ -490,8 +497,11 @@ def delete_history_item(job_id: str) -> Dict[str, Any]:
     return {"deleted": True, "job_id": job_id}
 
 
-@router.post("/jobs/{job_id}/open-in-coreldraw")
-def open_job_in_coreldraw(job_id: str) -> Dict[str, Any]:
+class OpenInRequest(BaseModel):
+    app_id: str
+
+
+def _resolve_job_output_file(job_id: str) -> tuple[Path, str]:
     with _STATE_LOCK:
         job = _JOBS.get(job_id)
     out_path = Path(job["output_path"]) if job and job.get("output_path") else None
@@ -503,10 +513,72 @@ def open_job_in_coreldraw(job_id: str) -> Dict[str, Any]:
             out_name = out_path.name[len(job_id) + 1 :]
     if not out_path or not out_path.exists():
         raise HTTPException(status_code=404, detail="Converted output file not found.")
+    return out_path, (out_name or out_path.name)
+
+
+@router.get("/jobs/{job_id}/open-targets")
+def get_job_open_targets(job_id: str) -> Dict[str, Any]:
+    out_path, out_name = _resolve_job_output_file(job_id)
+    ext = Path(out_name or out_path.name).suffix.lower().lstrip(".")
+    return {
+        "ext": ext,
+        "targets": get_open_targets_for_ext(ext),
+    }
+
+
+@router.post("/jobs/{job_id}/open-in")
+def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
+    out_path, out_name = _resolve_job_output_file(job_id)
+    app_id = (req.app_id or "").strip().lower()
+    if not app_id:
+        raise HTTPException(status_code=400, detail="Missing 'app_id'.")
+
+    online = get_online_target(app_id)
+    if online is not None:
+        downloads_dir = Path.home() / "Downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
+        dest = downloads_dir / out_name
+        if dest.exists():
+            stem = Path(out_name).stem
+            suffix = Path(out_name).suffix
+            counter = 1
+            while dest.exists():
+                dest = downloads_dir / f"{stem} ({counter}){suffix}"
+                counter += 1
+        shutil.copy2(str(out_path), str(dest))
+        return {
+            "launched": True,
+            "mode": "online",
+            "url": online["url"],
+            "saved_path": str(dest),
+            "message": f"Saved '{dest.name}' to Downloads. Drag and drop or open it in {online['name']}.",
+        }
 
     clean_dir = TEMP_DIR / "open" / job_id
     clean_dir.mkdir(parents=True, exist_ok=True)
-    clean_file = clean_dir / (out_name or out_path.name)
+    clean_file = clean_dir / out_name
+    shutil.copy2(str(out_path), str(clean_file))
+    try:
+        app_name = launch_offline_app(clean_file, app_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "launched": True,
+        "mode": "offline",
+        "url": None,
+        "saved_path": str(clean_file),
+        "message": f"Launched '{out_name}' in {app_name}.",
+    }
+
+
+@router.post("/jobs/{job_id}/open-in-coreldraw")
+def open_job_in_coreldraw(job_id: str) -> Dict[str, Any]:
+    out_path, out_name = _resolve_job_output_file(job_id)
+    clean_dir = TEMP_DIR / "open" / job_id
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    clean_file = clean_dir / out_name
     shutil.copy2(str(out_path), str(clean_file))
     try:
         open_in_coreldraw(clean_file)

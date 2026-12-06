@@ -145,3 +145,28 @@ export interface BatchQueueEntry {
   targetFormat: string
   mode: FidelityProfile
 }
+
+export interface OpenTargetItem {
+  id: string
+  name: string
+  mode: 'offline' | 'online'
+  installed: boolean
+  recommended: boolean
+  description: string
+  url?: string | null
+  formats: string[]
+}
+
+export interface OpenTargetsResponse {
+  ext: string
+  targets: OpenTargetItem[]
+}
+
+export interface OpenInAppResponse {
+  launched: boolean
+  mode?: string
+  url?: string | null
+  saved_path?: string | null
+  path?: string | null
+  message?: string | null
+}

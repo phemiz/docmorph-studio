@@ -1,4 +1,5 @@
 from __future__ import annotations
+import glob
 import os
 import shutil
 import subprocess
@@ -6,7 +7,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from app.config import CHROME_PATHS, EDGE_PATHS, LIBREOFFICE_PATHS
 
@@ -342,6 +343,320 @@ def open_in_coreldraw(file_path: Path) -> None:
     if not exe:
         raise RuntimeError("CorelDRAW executable (CorelDRW.exe) was not found on this machine.")
     subprocess.Popen([exe, str(file_path.resolve())])
+
+
+def _find_windows_app_exe(exe_names: List[str], extra_globs: List[str]) -> Optional[str]:
+    """Locate a Windows desktop executable via App Paths registry, Program Files globs, and PATH."""
+    if os.name == "nt":
+        try:
+            import winreg
+            for exe_name in exe_names:
+                for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    for reg_sub in (
+                        rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}",
+                        rf"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}",
+                    ):
+                        try:
+                            with winreg.OpenKey(hive, reg_sub) as k:
+                                val, _ = winreg.QueryValueEx(k, "")
+                                cand = val.strip().strip('"')
+                                if cand and os.path.isfile(cand):
+                                    return cand
+                        except OSError:
+                            pass
+        except Exception:
+            pass
+
+    for pattern in extra_globs:
+        expanded = os.path.expandvars(pattern)
+        matches = sorted(glob.glob(expanded), reverse=True)
+        for m in matches:
+            if os.path.isfile(m):
+                return m
+
+    for exe_name in exe_names:
+        found = shutil.which(exe_name)
+        if found:
+            return found
+    return None
+
+
+def find_photoshop_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["Photoshop.exe"],
+        [
+            r"C:\Program Files\Adobe\Adobe Photoshop*\Photoshop.exe",
+            r"C:\Program Files (x86)\Adobe\Adobe Photoshop*\Photoshop.exe",
+        ],
+    )
+
+
+def find_word_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["WINWORD.EXE"],
+        [
+            r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+            r"C:\Program Files\Microsoft Office\Office*\WINWORD.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\Office*\WINWORD.EXE",
+        ],
+    )
+
+
+def find_powerpoint_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["POWERPNT.EXE"],
+        [
+            r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\POWERPNT.EXE",
+            r"C:\Program Files\Microsoft Office\Office*\POWERPNT.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\Office*\POWERPNT.EXE",
+        ],
+    )
+
+
+def find_inkscape_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["inkscape.exe"],
+        [
+            r"C:\Program Files\Inkscape\bin\inkscape.exe",
+            r"C:\Program Files\Inkscape\inkscape.exe",
+            r"C:\Program Files (x86)\Inkscape\bin\inkscape.exe",
+            r"%LOCALAPPDATA%\Programs\Inkscape\bin\inkscape.exe",
+        ],
+    )
+
+
+def find_gimp_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["gimp-3.0.exe", "gimp-2.10.exe", "gimp.exe"],
+        [
+            r"C:\Program Files\GIMP 3*\bin\gimp-*.exe",
+            r"C:\Program Files\GIMP 2\bin\gimp-*.exe",
+            r"%LOCALAPPDATA%\Programs\GIMP 2\bin\gimp-*.exe",
+            r"%LOCALAPPDATA%\Programs\GIMP 3*\bin\gimp-*.exe",
+        ],
+    )
+
+
+_ONLINE_TARGETS: List[Dict[str, Any]] = [
+    {
+        "id": "vectorpea",
+        "name": "Vectorpea",
+        "mode": "online",
+        "installed": True,
+        "description": "Free in-browser vector editor for SVG, PDF, AI, and CDR files",
+        "url": "https://www.vectorpea.com/",
+        "formats": ["svg", "pdf", "cdr", "ai", "eps"],
+    },
+    {
+        "id": "photopea",
+        "name": "Photopea",
+        "mode": "online",
+        "installed": True,
+        "description": "In-browser PSD, SVG, PDF, and raster layer editor",
+        "url": "https://www.photopea.com/",
+        "formats": ["psd", "psb", "svg", "pdf", "jpg", "jpeg", "png", "webp"],
+    },
+    {
+        "id": "boxy_svg",
+        "name": "Boxy SVG",
+        "mode": "online",
+        "installed": True,
+        "description": "Clean online SVG vector graphics editor",
+        "url": "https://boxy-svg.com/app",
+        "formats": ["svg"],
+    },
+    {
+        "id": "canva",
+        "name": "Canva",
+        "mode": "online",
+        "installed": True,
+        "description": "Import PDF, SVG, PPTX, or DOCX designs into Canva",
+        "url": "https://www.canva.com/",
+        "formats": ["pdf", "svg", "pptx", "docx", "jpg", "jpeg", "png"],
+    },
+    {
+        "id": "figma",
+        "name": "Figma",
+        "mode": "online",
+        "installed": True,
+        "description": "Paste or import crisp SVG vectors and PDF frames",
+        "url": "https://www.figma.com/",
+        "formats": ["svg", "pdf", "jpg", "jpeg", "png"],
+    },
+    {
+        "id": "google_docs",
+        "name": "Google Docs",
+        "mode": "online",
+        "installed": True,
+        "description": "Edit DOCX, ODT, RTF, HTML, or TXT online in Google Docs",
+        "url": "https://docs.google.com/document/",
+        "formats": ["docx", "doc", "odt", "rtf", "txt", "html", "pdf"],
+    },
+    {
+        "id": "google_slides",
+        "name": "Google Slides",
+        "mode": "online",
+        "installed": True,
+        "description": "Edit PPTX, PPT, PPSX, or ODP presentations in Google Slides",
+        "url": "https://docs.google.com/presentation/",
+        "formats": ["pptx", "ppt", "ppsx", "odp", "pdf"],
+    },
+    {
+        "id": "office_online",
+        "name": "Microsoft 365 Online",
+        "mode": "online",
+        "installed": True,
+        "description": "Open Word, PowerPoint, or PDF files in Microsoft 365 web",
+        "url": "https://www.office.com/",
+        "formats": ["docx", "pptx", "xlsx", "pdf"],
+    },
+]
+
+
+def get_open_targets_for_ext(ext: str) -> List[Dict[str, Any]]:
+    ext_clean = (ext or "").lower().lstrip(".")
+
+    offline_specs: List[Dict[str, Any]] = [
+        {
+            "id": "coreldraw",
+            "name": "CorelDRAW",
+            "exe": find_coreldraw_exe(),
+            "description": "Edit ungrouped SVG vectors, CDR, PSD, and PDF layouts",
+            "formats": ["svg", "cdr", "cdt", "cmx", "pdf", "psd", "eps", "ai", "jpg", "png"],
+        },
+        {
+            "id": "photoshop",
+            "name": "Adobe Photoshop",
+            "exe": find_photoshop_exe(),
+            "description": "Edit layered PSD/PSB files, raster images, and PDFs",
+            "formats": ["psd", "psb", "jpg", "jpeg", "png", "tif", "tiff", "pdf", "svg"],
+        },
+        {
+            "id": "word",
+            "name": "Microsoft Word",
+            "exe": find_word_exe(),
+            "description": "Open DOCX, RTF, ODT, HTML, or PDF in Microsoft Word",
+            "formats": ["docx", "doc", "rtf", "odt", "html", "txt", "pdf"],
+        },
+        {
+            "id": "powerpoint",
+            "name": "Microsoft PowerPoint",
+            "exe": find_powerpoint_exe(),
+            "description": "Open PPTX, PPT, PPSX, or ODP slide decks",
+            "formats": ["pptx", "ppt", "ppsx", "odp", "pdf"],
+        },
+        {
+            "id": "libreoffice",
+            "name": "LibreOffice",
+            "exe": find_libreoffice_exe(),
+            "description": "Open ODT, DOCX, RTF, PPTX, SVG, or PDF in LibreOffice",
+            "formats": ["odt", "docx", "doc", "rtf", "pptx", "ppt", "odp", "xlsx", "pdf", "svg", "html"],
+        },
+        {
+            "id": "inkscape",
+            "name": "Inkscape",
+            "exe": find_inkscape_exe(),
+            "description": "Open and edit SVG vectors and PDF graphics in Inkscape",
+            "formats": ["svg", "pdf", "cdr", "png"],
+        },
+        {
+            "id": "gimp",
+            "name": "GIMP",
+            "exe": find_gimp_exe(),
+            "description": "Edit PSD layers, raster images, PDFs, or SVGs in GIMP",
+            "formats": ["psd", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "pdf", "svg"],
+        },
+        {
+            "id": "system_default",
+            "name": "Default Windows App",
+            "exe": "__os_startfile__",
+            "description": "Open with your system's default application for this file type",
+            "formats": ["*"],
+        },
+    ]
+
+    targets: List[Dict[str, Any]] = []
+    for spec in offline_specs:
+        installed = spec["exe"] is not None
+        fmts = spec["formats"]
+        supports_ext = ("*" in fmts) or (ext_clean in fmts)
+        recommended = bool(installed and ext_clean in fmts and spec["id"] != "system_default")
+        targets.append({
+            "id": spec["id"],
+            "name": spec["name"],
+            "mode": "offline",
+            "installed": installed,
+            "recommended": recommended,
+            "description": spec["description"],
+            "url": None,
+            "formats": fmts,
+            "supports_ext": supports_ext,
+        })
+
+    for spec in _ONLINE_TARGETS:
+        fmts = spec["formats"]
+        supports_ext = ext_clean in fmts
+        targets.append({
+            "id": spec["id"],
+            "name": spec["name"],
+            "mode": "online",
+            "installed": True,
+            "recommended": supports_ext,
+            "description": spec["description"],
+            "url": spec["url"],
+            "formats": fmts,
+            "supports_ext": supports_ext,
+        })
+
+    # Sort recommended & installed matches near the top within offline/online groups
+    targets.sort(
+        key=lambda t: (
+            0 if t["mode"] == "offline" else 1,
+            0 if t["recommended"] else (1 if t["supports_ext"] else 2),
+            0 if t["installed"] else 1,
+        )
+    )
+    for t in targets:
+        t.pop("supports_ext", None)
+    return targets
+
+
+def launch_offline_app(file_path: Path, app_id: str) -> str:
+    """Launch an installed offline desktop application with the target file. Returns app display name."""
+    finders = {
+        "coreldraw": ("CorelDRAW", find_coreldraw_exe),
+        "photoshop": ("Adobe Photoshop", find_photoshop_exe),
+        "word": ("Microsoft Word", find_word_exe),
+        "powerpoint": ("Microsoft PowerPoint", find_powerpoint_exe),
+        "libreoffice": ("LibreOffice", find_libreoffice_exe),
+        "inkscape": ("Inkscape", find_inkscape_exe),
+        "gimp": ("GIMP", find_gimp_exe),
+    }
+    if app_id == "system_default":
+        if os.name == "nt":
+            os.startfile(str(file_path.resolve()))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", str(file_path.resolve())])
+        return "Default Windows App"
+
+    if app_id not in finders:
+        raise ValueError(f"Unknown desktop app_id: '{app_id}'")
+
+    display_name, finder = finders[app_id]
+    exe = finder()
+    if not exe:
+        raise RuntimeError(f"{display_name} is not installed on this machine.")
+    subprocess.Popen([exe, str(file_path.resolve())])
+    return display_name
+
+
+def get_online_target(app_id: str) -> Optional[Dict[str, Any]]:
+    for spec in _ONLINE_TARGETS:
+        if spec["id"] == app_id:
+            return spec
+    return None
 
 
 def _list_corel_pids() -> set[int]:
