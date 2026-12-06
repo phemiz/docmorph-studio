@@ -4,41 +4,123 @@ import base64
 import html as html_lib
 import io
 import math
+import os
 import re
-from typing import Dict, List, Optional, Tuple
+import xml.etree.ElementTree as ET
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
+import fitz
 import numpy as np
 from PIL import Image
 
-from app.models import ConversionOptions
-from app.utils.fonts import is_near_white, resolve_font_name, rgb_tuple_to_hex
+from app.models import ConversionOptions, DocumentFingerprint, FontFingerprint
+from app.utils.fonts import is_font_installed, is_near_white, resolve_font_name, rgb_tuple_to_hex, suggest_fallback_font
 
-# Compact high-frequency English & document vocabulary for splitting glued OCR tokens
+# Cached singletons for speed across single & batch jobs
+_OCR_ENGINE = None
+_FITZ_FONT_CACHE: Dict[Tuple[str, bool, bool], fitz.Font] = {}
+
+
+def get_rapidocr_engine():
+    """Return a shared RapidOCR instance across inspection, SVG tracing, and OCR pipelines."""
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _OCR_ENGINE = RapidOCR()
+    return _OCR_ENGINE
+
+
+# Compact high-frequency English & document vocabulary for splitting genuinely glued OCR tokens
 _COMMON_WORDS = {
-    "a", "an", "and", "applicant", "are", "as", "at", "be", "been", "being", "birth", "born", "by",
-    "certificate", "certify", "chairman", "citizenship", "community", "concessions",
-    "confirmation", "consequently", "date", "day", "days", "details", "district",
-    "document", "each", "entitled", "family", "father", "fathers", "federal", "for",
-    "form", "from", "full", "fully", "genuine", "given", "government", "hands", "has",
-    "have", "he", "her", "here", "his", "home", "in", "indigene", "insert", "is",
-    "issued", "it", "kwara", "lagos", "law", "lga", "local", "located", "maiden",
-    "mother", "mothers", "name", "natively", "nigeria", "no", "number", "of", "official",
-    "on", "or", "origin", "our", "passport", "person", "photograph", "place", "please",
-    "privileges", "proper", "quarters", "recommended", "republic", "required", "rights",
-    "ruler", "sample", "only", "screening", "seal", "secretary", "she", "signature",
-    "stamp", "state", "that", "the", "their", "them", "therefore", "this", "to", "town",
-    "traced", "traditional", "rulers", "authorities", "under", "verification", "ward",
-    "was", "were", "who", "whose", "with", "year", "area", "any", "assistance", "may",
-    "require", "company", "limited", "invoice", "receipt", "total", "amount", "paid",
-    "address", "phone", "email", "website", "approved", "school", "fees", "session",
-    "term", "student", "class", "welcome", "report", "quarterly", "summary", "executive",
-    "morph", "vector", "studio",
+    "a", "accorded", "address", "all", "amount", "an", "ancestral", "and", "any", "applicant",
+    "approved", "are", "area", "as", "assistance", "at", "authorities", "be", "been", "being",
+    "birth", "born", "by", "certificate", "certify", "chairman", "chief", "citizenship",
+    "class", "community", "company", "compound", "concessions", "confirmation", "consequently",
+    "date", "day", "days", "details", "district", "document", "each", "email", "entitled",
+    "executive", "family", "father", "fathers", "federal", "fees", "following", "for", "form",
+    "from", "full", "fully", "genuine", "given", "government", "hands", "has", "have", "he",
+    "her", "here", "his", "home", "in", "indigene", "indigenes", "insert", "invoice", "is",
+    "issued", "it", "kwara", "lagos", "law", "lga", "limited", "local", "located", "maiden",
+    "may", "morph", "mother", "mothers", "name", "natively", "nigeria", "no", "number", "of",
+    "official", "on", "only", "or", "origin", "our", "paid", "passport", "person", "phone",
+    "photograph", "place", "please", "privileges", "proper", "quarterly", "quarters", "receipt",
+    "recommended", "report", "republic", "require", "required", "rights", "ruler", "rulers",
+    "sample", "school", "screening", "seal", "secretary", "session", "she", "signature",
+    "stamp", "state", "student", "studio", "summary", "term", "that", "the", "their", "them",
+    "therefore", "this", "to", "total", "town", "traced", "traditional", "under", "vector",
+    "verification", "ward", "was", "website", "welcome", "were", "who", "whose", "with", "year",
+}
+
+_FONT_FILE_CANDIDATES: Dict[Tuple[str, bool, bool], Tuple[str, ...]] = {
+    ("Arial", False, False): ("arial.ttf",),
+    ("Arial", True, False): ("arialbd.ttf", "arial.ttf"),
+    ("Arial", False, True): ("ariali.ttf", "arial.ttf"),
+    ("Arial", True, True): ("arialbi.ttf", "arialbd.ttf"),
+    ("Arial Narrow", False, False): ("ARIALN.TTF", "arialn.ttf", "arial.ttf"),
+    ("Arial Narrow", True, False): ("ARIALNB.TTF", "arialnb.ttf", "ARIALN.TTF", "arialbd.ttf"),
+    ("Arial Narrow", False, True): ("ARIALNI.TTF", "arialni.ttf", "ARIALN.TTF"),
+    ("Arial Narrow", True, True): ("ARIALNBI.TTF", "arialnbi.ttf", "ARIALNB.TTF"),
+    ("Impact", False, False): ("impact.ttf", "ARIALNB.TTF", "arialbd.ttf"),
+    ("Impact", True, False): ("impact.ttf", "ARIALNB.TTF", "arialbd.ttf"),
+    ("Times New Roman", False, False): ("times.ttf",),
+    ("Times New Roman", True, False): ("timesbd.ttf", "times.ttf"),
+    ("Times New Roman", False, True): ("timesi.ttf", "times.ttf"),
+    ("Times New Roman", True, True): ("timesbi.ttf", "timesbd.ttf"),
+    ("Georgia", False, False): ("georgia.ttf", "times.ttf"),
+    ("Georgia", True, False): ("georgiab.ttf", "georgia.ttf", "timesbd.ttf"),
+    ("Georgia", False, True): ("georgiai.ttf", "georgia.ttf", "timesi.ttf"),
+    ("Georgia", True, True): ("georgiaz.ttf", "georgiab.ttf", "timesbi.ttf"),
+    ("Calibri", False, False): ("calibri.ttf", "arial.ttf"),
+    ("Calibri", True, False): ("calibrib.ttf", "calibri.ttf", "arialbd.ttf"),
+    ("Segoe Script", False, False): ("segoesc.ttf", "segoepr.ttf", "georgiai.ttf"),
+    ("Segoe Script", True, False): ("segoescb.ttf", "segoesc.ttf", "georgiab.ttf"),
 }
 
 
+def _get_fitz_font(family: str, bold: bool = False, italic: bool = False) -> fitz.Font:
+    key = (family, bold, italic)
+    cached = _FITZ_FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    candidates = _FONT_FILE_CANDIDATES.get(key) or _FONT_FILE_CANDIDATES.get((family, False, False)) or ("arial.ttf",)
+    for fname in candidates:
+        fp = win_fonts / fname
+        if fp.is_file():
+            try:
+                f = fitz.Font(fontfile=str(fp))
+                _FITZ_FONT_CACHE[key] = f
+                return f
+            except Exception:
+                continue
+
+    fallback_name = "tiro" if any(s in family.lower() for s in ("times", "georgia", "serif")) else "helv"
+    f = fitz.Font(fallback_name)
+    _FITZ_FONT_CACHE[key] = f
+    return f
+
+
+def _measure_text_width_pt(family: str, bold: bool, italic: bool, text: str, fontsize_pt: float) -> float:
+    if not text:
+        return 0.0
+    try:
+        f = _get_fitz_font(family, bold=bold, italic=italic)
+        w = float(f.text_length(text, fontsize=fontsize_pt))
+        if family == "Arial Narrow" and "Narrow" not in (f.name or ""):
+            w *= 0.80
+        elif family == "Impact" and "Impact" not in (f.name or ""):
+            w *= 0.78
+        return max(1.0, w)
+    except Exception:
+        return max(1.0, fontsize_pt * len(text) * 0.50)
+
+
 def _segment_glued_word(token: str) -> str:
-    """Split a glued alphabetic word (e.g. LAGOSSTATEGOVERNMENT or isto) using DP."""
+    """Split an accidentally glued alphabetic OCR token (e.g. KWARASTATEGOVERNMENT) using DP."""
     if len(token) < 4 or not token.isalpha():
         return token
     low = token.lower()
@@ -56,8 +138,7 @@ def _segment_glued_word(token: str) -> str:
         for j in range(i + 1, min(n + 1, i + 16)):
             sub = low[i:j]
             if sub in _COMMON_WORDS:
-                # Prefer longer recognized words
-                cost = base_cost + (1.0 if len(sub) >= 3 else 2.0) - len(sub) * 0.15
+                cost = base_cost + (1.0 if len(sub) >= 3 else 2.2) - len(sub) * 0.16
                 if dp[j] is None or cost < dp[j][0]:
                     dp[j] = (cost, i)
 
@@ -76,52 +157,115 @@ def _segment_glued_word(token: str) -> str:
     return " ".join(parts)
 
 
-def restore_ocr_spaces(text: str) -> str:
-    """Restore missing spaces in RapidOCR text lines at punctuation, case changes, and glued words."""
+def restore_ocr_spaces(text: str, crop_ink: Optional[np.ndarray] = None, ink_h: int = 0) -> str:
+    """
+    Restore genuine missing spaces in RapidOCR text WITHOUT stripping existing spaces,
+    without corrupting casing (e.g. Kwara stays Kwara), and using pixel gaps when available
+    to distinguish 'ORIGIN / CITIZENSHIP' from 'His/Her'.
+    """
     if not text:
         return text
+
     s = text.strip()
-    # Common RapidOCR visual confusions inside known phrases
+    # Fix well-known RapidOCR visual confusions cleanly without mutating legitimate casing
+    s = re.sub(r"\bKWara\b", "Kwara", s)
     s = re.sub(r"\bB(?:o|c)(?:m|rr\.?)(?:o|c)n\b", "Born on", s, flags=re.I)
     s = re.sub(r"\bGove[rn]mment\b", "Government", s, flags=re.I)
 
-    # Space around brackets, colons, commas, and possessive apostrophes when missing
-    s = re.sub(r"([a-zA-Z0-9])(\[)", r"\1 \2", s)
-    s = re.sub(r"(\])([a-zA-Z0-9])", r"\1 \2", s)
-    s = re.sub(r"([,;:])([A-Za-z0-9\[])", r"\1 \2", s)
+    # Ensure spaces outside brackets if alphanumeric hugs '[' or ']'
+    s = re.sub(r"([A-Za-z0-9,])(\[)", r"\1 \2", s)
+    s = re.sub(r"(\])([A-Za-z0-9])", r"\1 \2", s)
+    # Restore space after comma/semicolon/colon when followed immediately by a word or bracket (skip digits like 00:00)
+    s = re.sub(r"([,;:])([A-Za-z\[])", r"\1 \2", s)
+    # Possessive missing space (e.g. MOTHER'SNAME -> MOTHER'S NAME)
     s = re.sub(r"('(?:s|S))([A-Za-z])", r"\1 \2", s)
-    # CamelCase boundaries (e.g. andMother -> and Mother, isanIndigene -> isan Indigene)
-    s = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)
+    # CamelCase accidental join (e.g. andMother -> and Mother), preserving intentional short words
+    s = re.sub(r"([a-z]{2,})([A-Z][a-z]+)", r"\1 \2", s)
 
-    # Also split glued words inside [BRACKETED] placeholders
-    def _split_bracketed(m):
-        inner = m.group(1).strip()
-        segs = []
-        for part in re.split(r"([^A-Za-z]+)", inner):
-            if part.isalpha():
-                segs.append(_segment_glued_word(part))
-            else:
-                segs.append(part)
-        return "[" + "".join(segs) + "]"
+    # Split glued alpha runs EVERYWHERE without altering existing whitespace or bracket padding!
+    def _split_alpha_segment(seg: str) -> str:
+        # Preserve spaces inside [ LGA NAME ] verbatim!
+        if not seg.isalpha():
+            return seg
+        return _segment_glued_word(seg)
 
-    s = re.sub(r"\[([^\]]+)\]", _split_bracketed, s)
+    # Process token-by-token preserving explicit slash spacing or pixel-verified slash spacing
+    has_spaced_slash_in_pixels = False
+    if crop_ink is not None and ink_h >= 6 and "/" in s:
+        # Check if there are multiple distinct wide whitespace gaps (> 0.28 * ink_h) inside the crop
+        col_has = (np.sum(crop_ink > 0, axis=0) > 0).astype(np.uint8)
+        gaps: List[int] = []
+        run = 0
+        seen_ink = False
+        for v in col_has:
+            if v:
+                if seen_ink and run > 0:
+                    gaps.append(run)
+                seen_ink = True
+                run = 0
+            elif seen_ink:
+                run += 1
+        wide_thresh = max(3.0, ink_h * 0.24)
+        wide_count = sum(1 for g in gaps if g >= wide_thresh)
+        # If there are wide gaps around separator / multi-word uppercase phrase
+        if wide_count >= 1:
+            has_spaced_slash_in_pixels = True
 
-    tokens = s.split()
-    fixed: List[str] = []
-    for tok in tokens:
-        if any(ch in tok for ch in "/0123456789[]"):
-            m = re.match(r"^([A-Za-z]+)(:?)$", tok)
-            if m:
-                fixed.append(_segment_glued_word(m.group(1)) + m.group(2))
-            else:
-                fixed.append(tok)
+    # Preserve spaces around brackets if horizontal pixel columns show blank gap right inside '[' or ']'
+    if crop_ink is not None and ink_h >= 6 and ("[" in s or "]" in s):
+        s = re.sub(r"\[\s*([^\[\]]+?)\s*\]", lambda m: "[ " + m.group(1).strip() + " ]" if m.group(1).strip().endswith("NAME") or " " in m.group(1).strip() else "[" + m.group(1).strip() + "]", s)
+
+    parts = re.split(r"(\s+)", s)
+    out_parts: List[str] = []
+    for part in parts:
+        if not part or part.isspace():
+            out_parts.append(part)
+            continue
+
+        # Preserve single "/" separators between words!
+        if part == "/":
+            out_parts.append("/")
+            continue
+
+        # For tokens containing slashes (e.g. ORIGIN/CITIZENSHIP, TRADITIONALRULER/, STAMP/SEAL)
+        if "/" in part:
+            # Skip date/form-code patterns like DD/MM/YYYY, KW/(LGA)/2026/[NUMBER], LGS/00/00000
+            is_code_or_date = bool(re.search(r"\d|\(|\)", part)) or all(
+                len(seg) <= 4 for seg in re.findall(r"[A-Za-z]+", part)
+            )
+            sub_tokens = re.split(r"(/)", part)
+            rebuilt_sub: List[str] = []
+            for st in sub_tokens:
+                if st == "/":
+                    if not is_code_or_date and (
+                        has_spaced_slash_in_pixels
+                        or any(len(w) >= 5 and w.isupper() for w in re.findall(r"[A-Za-z]+", part))
+                    ):
+                        # Wait: only insert space on the side(s) that have an alphabetic word
+                        rebuilt_sub.append("/")
+                    else:
+                        rebuilt_sub.append("/")
+                else:
+                    # Segment any glued alphabetic chunks inside e.g. TRADITIONALRULER or ORIGIN
+                    chunks = re.split(r"([A-Za-z]+)", st)
+                    rebuilt_sub.append("".join(_split_alpha_segment(c) for c in chunks))
+            joined = "".join(rebuilt_sub)
+            if not is_code_or_date and (
+                has_spaced_slash_in_pixels
+                or any(len(w) >= 5 and w.isupper() for w in re.findall(r"[A-Za-z]+", joined))
+            ):
+                # Add spaces cleanly around '/' between words (keep trailing '/' like TRADITIONAL RULER/ without trailing space)
+                joined = re.sub(r"([A-Za-z\]])/([A-Za-z\[])", r"\1 / \2", joined)
+            out_parts.append(joined)
         else:
-            m = re.match(r"^([A-Za-z]+)([^A-Za-z]*)$", tok)
-            if m:
-                fixed.append(_segment_glued_word(m.group(1)) + m.group(2))
-            else:
-                fixed.append(tok)
-    return re.sub(r"\s{2,}", " ", " ".join(fixed)).strip()
+            # Segment alphabetic chunks while keeping brackets & spaces untouched (e.g. [ LGA NAME ])
+            chunks = re.split(r"([A-Za-z]+)", part)
+            out_parts.append("".join(_split_alpha_segment(c) for c in chunks))
+
+    res_str = "".join(out_parts)
+    # Collapse accidental triple spaces while keeping intentional single space inside [ LGA NAME ]
+    res_str = re.sub(r"[ \t]{2,}", " ", res_str).strip()
+    return res_str
 
 
 def _sample_edge_bg(img: Image.Image) -> str:
@@ -133,13 +277,98 @@ def _sample_edge_bg(img: Image.Image) -> str:
     quant = (edges // 4) * 4
     vals, counts = np.unique(quant.reshape(-1, 3), axis=0, return_counts=True)
     idx = int(np.argmax(counts))
-    if counts[idx] / len(edges) < 0.50:
+    if counts[idx] / max(1, len(edges)) < 0.50:
         return "#FFFFFF"
     dom = vals[idx]
     mask = np.all(np.abs(edges.astype(int) - dom.astype(int)) <= 10, axis=1)
     exact = np.median(edges[mask], axis=0).astype(int)
     hx = rgb_tuple_to_hex((int(exact[0]), int(exact[1]), int(exact[2])))
-    return "#FFFFFF" if is_near_white(hx, threshold=250) else hx
+    return "#FFFFFF" if is_near_white(hx, threshold=252) else hx
+
+
+def _cluster_dominant_palette(
+    arr_rgb: np.ndarray,
+    ocr_colors: List[Tuple[str, int]],
+    edge_bg: str,
+) -> Tuple[List[str], List[str]]:
+    """
+    Build clean text/accent foreground palette and background palette without bilinear-blur muddying.
+    Prioritizes actual core text fill hexes plus saturated/high-contrast border/crest clusters.
+    """
+    fg_clusters: List[Tuple[np.ndarray, int]] = []
+
+    def _add_color(rgb_arr: np.ndarray, weight: int) -> None:
+        hx = rgb_tuple_to_hex((int(rgb_arr[0]), int(rgb_arr[1]), int(rgb_arr[2])))
+        if is_near_white(hx, threshold=244):
+            return
+        for idx, (c_rgb, c_w) in enumerate(fg_clusters):
+            if float(np.linalg.norm(c_rgb.astype(np.float32) - rgb_arr.astype(np.float32))) <= 28.0:
+                if weight > c_w:
+                    fg_clusters[idx] = (rgb_arr.copy(), c_w + weight)
+                else:
+                    fg_clusters[idx] = (c_rgb, c_w + weight)
+                return
+        fg_clusters.append((rgb_arr.copy(), weight))
+
+    # 1. Weight OCR eroded core glyph colors heavily FIRST so actual text colors lead Detected Palette
+    ocr_clusters: List[Tuple[np.ndarray, int]] = []
+    for hx, area_w in ocr_colors:
+        rgb = np.array([int(hx[i : i + 2], 16) for i in (1, 3, 5)], dtype=np.uint8)
+        if is_near_white(hx, threshold=240):
+            continue
+        merged = False
+        for idx, (c_rgb, c_w) in enumerate(ocr_clusters):
+            if float(np.linalg.norm(c_rgb.astype(np.float32) - rgb.astype(np.float32))) <= 26.0:
+                if area_w > c_w:
+                    ocr_clusters[idx] = (rgb.copy(), c_w + area_w)
+                else:
+                    ocr_clusters[idx] = (c_rgb, c_w + area_w)
+                merged = True
+                break
+        if not merged:
+            ocr_clusters.append((rgb.copy(), max(100, area_w)))
+
+    ocr_clusters.sort(key=lambda item: item[1], reverse=True)
+    text_palette: List[str] = []
+    for rgb_v, _ in ocr_clusters[:8]:
+        hx = rgb_tuple_to_hex((int(rgb_v[0]), int(rgb_v[1]), int(rgb_v[2])))
+        if hx not in text_palette:
+            text_palette.append(hx)
+
+    # 2. Sample crisp subsampled non-background accent pixels (borders, seals, emblems) via step-slicing
+    h_img, w_img = arr_rgb.shape[:2]
+    step = max(1, min(h_img, w_img) // 260)
+    sub = arr_rgb[::step, ::step].reshape(-1, 3)
+    bg_rgb = np.array([int(edge_bg[i : i + 2], 16) for i in (1, 3, 5)], dtype=np.int16)
+    dists = np.linalg.norm(sub.astype(np.int16) - bg_rgb, axis=1)
+    fg_sub = sub[dists > 26.0]
+    if len(fg_sub) > 0:
+        quant = (fg_sub // 20) * 20 + 10
+        vals, counts = np.unique(quant, axis=0, return_counts=True)
+        order = np.argsort(-counts)
+        for q_i in order[:16]:
+            c_rgb = np.clip(vals[q_i], 0, 255).astype(np.uint8)
+            sat = int(c_rgb.max()) - int(c_rgb.min())
+            w = int(counts[q_i]) * (4 if sat >= 28 else 1)
+            _add_color(c_rgb, w)
+
+    fg_clusters.sort(key=lambda item: item[1], reverse=True)
+    for rgb_v, _ in fg_clusters[:10]:
+        if len(text_palette) >= 10:
+            break
+        hx = rgb_tuple_to_hex((int(rgb_v[0]), int(rgb_v[1]), int(rgb_v[2])))
+        # Skip if already close to an existing palette color
+        if any(
+            float(np.linalg.norm(rgb_v.astype(np.float32) - np.array([int(e[i : i + 2], 16) for i in (1, 3, 5)], dtype=np.float32))) <= 26.0
+            for e in text_palette
+        ):
+            continue
+        text_palette.append(hx)
+
+    bg_palette = [edge_bg]
+    if edge_bg != "#FFFFFF":
+        bg_palette.append("#FFFFFF")
+    return text_palette or ["#0F172A"], bg_palette
 
 
 def _rgba_crop_to_data_uri(rgba_arr: np.ndarray) -> str:
@@ -213,6 +442,457 @@ def _trace_crop_to_paths(
     return paths
 
 
+def _merge_same_line_ocr_items(raw_items: List[Any], img_w: int, img_h: int) -> List[Tuple[Any, str, float]]:
+    """Keep RapidOCR detections sorted top-to-bottom, merging micro-fragments on the exact same text baseline only when clearly broken inside a line."""
+    if not raw_items:
+        return []
+    parsed: List[Dict[str, Any]] = []
+    for item in raw_items:
+        box, txt, conf = item
+        raw_txt = str(txt or "").strip()
+        if not raw_txt or float(conf) < 0.36:
+            continue
+        dx = float(box[1][0]) - float(box[0][0])
+        dy = float(box[1][1]) - float(box[0][1])
+        angle = abs(math.degrees(math.atan2(dy, dx)))
+        if angle > 10.0:
+            # Skip rotated diagonal watermarks (e.g. SAMPLE ONLY) so Layer 1 preserves them cleanly!
+            continue
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        x0, x1 = max(0.0, min(xs)), min(float(img_w - 1), max(xs))
+        y0, y1 = max(0.0, min(ys)), min(float(img_h - 1), max(ys))
+        if (x1 - x0) < 4 or (y1 - y0) < 4:
+            continue
+        parsed.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "cy": (y0 + y1) / 2.0, "h": y1 - y0, "txt": raw_txt, "conf": float(conf)})
+
+    parsed.sort(key=lambda d: (round(d["cy"] / max(4.0, d["h"] * 0.45)), d["x0"]))
+    out: List[Tuple[Any, str, float]] = []
+    for p in parsed:
+        box_pts = [[p["x0"], p["y0"]], [p["x1"], p["y0"]], [p["x1"], p["y1"]], [p["x0"], p["y1"]]]
+        out.append((box_pts, p["txt"], p["conf"]))
+    return out
+
+
+def _detect_dash_pattern(samples: np.ndarray, bg_rgb: np.ndarray, scale_pt: float) -> Tuple[bool, Optional[str], Optional[str]]:
+    """
+    Inspect 1D RGB samples along a perimeter/line to sample true stroke color
+    and determine if the stroke is solid vs dashed (e.g. '4.0 3.0').
+    """
+    if len(samples) < 10:
+        return False, None, None
+    dists = np.linalg.norm(samples.astype(np.int16) - bg_rgb, axis=1)
+    fg = dists > 22.0
+    if int(np.count_nonzero(fg)) < max(4, int(len(samples) * 0.14)):
+        return False, None, None
+
+    fg_pixels = samples[fg]
+    # Use darker percentile of stroke pixels to avoid anti-aliased edge lightening
+    lums = 0.299 * fg_pixels[:, 0] + 0.587 * fg_pixels[:, 1] + 0.114 * fg_pixels[:, 2]
+    dark_cut = np.percentile(lums, 45)
+    core_stroke = fg_pixels[lums <= max(dark_cut, float(lums.min()) + 5.0)]
+    med = np.median(core_stroke, axis=0).astype(int)
+    stroke_hex = rgb_tuple_to_hex((int(med[0]), int(med[1]), int(med[2])))
+    if is_near_white(stroke_hex, threshold=232):
+        return False, None, None
+
+    # Check periodicity of ink vs gap runs to detect dashed patterns cleanly
+    runs_on: List[int] = []
+    runs_off: List[int] = []
+    cur_state = bool(fg[0])
+    cur_len = 1
+    for flag in fg[1:]:
+        b = bool(flag)
+        if b == cur_state:
+            cur_len += 1
+        else:
+            if cur_state:
+                runs_on.append(cur_len)
+            else:
+                runs_off.append(cur_len)
+            cur_state = b
+            cur_len = 1
+    if cur_state:
+        runs_on.append(cur_len)
+    else:
+        runs_off.append(cur_len)
+
+    fg_frac = float(np.mean(fg))
+    if 0.22 <= fg_frac <= 0.80 and len(runs_on) >= 5 and len(runs_off) >= 4:
+        med_on = max(2.0, float(np.median(runs_on)) * scale_pt)
+        med_off = max(1.8, float(np.median(runs_off)) * scale_pt)
+        return True, stroke_hex, f"{med_on:.2f} {med_off:.2f}"
+
+    return True, stroke_hex, None
+
+
+def analyze_raster_typography(
+    img: Image.Image,
+    page_w: float,
+    page_h: float,
+    options: Optional[ConversionOptions] = None,
+    run_ocr: bool = True,
+) -> Dict[str, Any]:
+    """
+    Shared high-accuracy typography, eroded core color, and font-family analyzer for
+    raster images and scanned PDF pages. Powers both Studio Inspector and SVG/OCR reconstruction.
+    """
+    options = options or ConversionOptions()
+    rgb_full = img.convert("RGB")
+
+    # Preserve crisp native resolution up to 2200px (avoid blurry synthetic upscaling on small screenshots)
+    if max(rgb_full.size) > 2200:
+        work_img = rgb_full.copy()
+        work_img.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
+    else:
+        work_img = rgb_full
+
+    img_w, img_h = max(1, work_img.width), max(1, work_img.height)
+    sx = page_w / img_w
+    sy = page_h / img_h
+
+    edge_bg = _sample_edge_bg(work_img)
+    bg_rgb = np.array([int(edge_bg[i : i + 2], 16) for i in (1, 3, 5)], dtype=np.int16)
+    arr_rgb = np.asarray(work_img, dtype=np.uint8)
+
+    text_blocks: List[Dict[str, Any]] = []
+    text_ink_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    ocr_color_weights: List[Tuple[str, int]] = []
+    font_map: Dict[str, Dict[str, Any]] = {}
+
+    if run_ocr and options.auto_ocr:
+        try:
+            ocr = get_rapidocr_engine()
+            raw_res, _ = ocr(arr_rgb)
+            merged_items = _merge_same_line_ocr_items(raw_res or [], img_w, img_h)
+
+            for box, raw_txt, conf in merged_items:
+                xs = [int(round(float(pt[0]))) for pt in box]
+                ys = [int(round(float(pt[1]))) for pt in box]
+                x0, y0 = max(0, min(xs)), max(0, min(ys))
+                x1, y1 = min(img_w - 1, max(xs)), min(img_h - 1, max(ys))
+                bw, bh = x1 - x0, y1 - y0
+                if bw < 4 or bh < 4:
+                    continue
+
+                crop = arr_rgb[y0 : y1 + 1, x0 : x1 + 1]
+                ch, cw = crop.shape[:2]
+                # Sample background strictly from an expanded outer halo around the OCR box (prevents heavy Impact/all-caps
+                # glyphs that touch box edges from poisoning local_bg with ink color!)
+                hx0, hy0 = max(0, x0 - 6), max(0, y0 - 6)
+                hx1, hy1 = min(img_w - 1, x1 + 6), min(img_h - 1, y1 + 6)
+                halo = arr_rgb[hy0 : hy1 + 1, hx0 : hx1 + 1]
+                halo_border = np.vstack([halo[0, :], halo[-1, :], halo[:, 0], halo[:, -1]]).astype(np.int16)
+                # Prefer brightest/closest-to-page-bg pixels from outer halo
+                hb_dists = np.linalg.norm(halo_border - bg_rgb, axis=1)
+                bg_cands = halo_border[hb_dists <= max(32.0, float(np.percentile(hb_dists, 45)))]
+                local_bg = np.median(bg_cands if len(bg_cands) > 0 else halo_border, axis=0)
+                dists_2d = np.linalg.norm(crop.astype(np.int16) - local_bg, axis=2)
+
+                # If Impact/thick glyph strokes occupy >44% of tight box, use lower contrast floor vs true paper local_bg
+                thresh = max(24.0, min(65.0, float(np.percentile(dists_2d, 35)) + 16.0))
+                ink_2d = (dists_2d > thresh).astype(np.uint8) * 255
+                if not np.any(ink_2d):
+                    continue
+
+                ink_ys, ink_xs = np.where(ink_2d > 0)
+                if len(ink_ys) == 0:
+                    continue
+                ink_y0, ink_y1 = int(ink_ys.min()), int(ink_ys.max())
+                ink_x0, ink_x1 = int(ink_xs.min()), int(ink_xs.max())
+                actual_ink_h = max(3, ink_y1 - ink_y0 + 1)
+                actual_ink_w = max(3, ink_x1 - ink_x0 + 1)
+
+                # Tightly dilated glyph ink mask (NEVER erase wide rectangular boxes so diagonal watermarks stay unclipped!)
+                k_ink = max(2, min(7, int(round(actual_ink_h * 0.14)) | 1))
+                ink_tight = cv2.dilate(ink_2d, np.ones((k_ink, k_ink), np.uint8), iterations=1)
+                text_ink_mask[y0 : y1 + 1, x0 : x1 + 1] = np.maximum(
+                    text_ink_mask[y0 : y1 + 1, x0 : x1 + 1], ink_tight
+                )
+
+                crop_tight_ink = ink_2d[ink_y0 : ink_y1 + 1, ink_x0 : ink_x1 + 1]
+                txt_clean = restore_ocr_spaces(raw_txt, crop_ink=crop_tight_ink, ink_h=actual_ink_h)
+
+                # Sample foreground ink color strictly from eroded core interior pixels (no anti-aliased halo drift!)
+                erode_k = max(2, int(round(actual_ink_h * 0.11)))
+                core_mask = cv2.erode(ink_2d, np.ones((erode_k, erode_k), np.uint8), iterations=1)
+                high_contrast = crop[dists_2d > max(28.0, float(np.percentile(dists_2d, 86)))]
+
+                if np.count_nonzero(core_mask) >= 8:
+                    core_dists = dists_2d[core_mask > 0]
+                    core_pixels = crop[core_mask > 0]
+                    top_core = core_pixels[core_dists >= np.percentile(core_dists, 35)]
+                    fill_med = np.median(top_core if len(top_core) > 0 else core_pixels, axis=0).astype(int)
+                elif len(high_contrast) > 0:
+                    fill_med = np.median(high_contrast, axis=0).astype(int)
+                else:
+                    fill_med = np.array([15, 23, 42], dtype=int)
+
+                fill_rgb = fill_med.astype(np.int16)
+                ink_hex = rgb_tuple_to_hex((int(fill_med[0]), int(fill_med[1]), int(fill_med[2])))
+                ocr_color_weights.append((ink_hex, max(60, actual_ink_h * max(12, len(txt_clean) * 4))))
+
+                # Detect genuine outline stroke ONLY on high-chroma distinct rims (avoid green watermark / AA halos)
+                rim_mask = cv2.subtract(ink_2d, core_mask)
+                rim_hex: Optional[str] = None
+                if actual_ink_h >= 18 and np.count_nonzero(core_mask) >= 24 and np.count_nonzero(rim_mask) >= 18:
+                    rim_pixels = crop[rim_mask > 0].astype(np.float32)
+                    f_vec = fill_rgb.astype(np.float32)
+                    b_vec = local_bg.astype(np.float32)
+                    d_fill = np.linalg.norm(rim_pixels - f_vec, axis=1)
+                    d_bg = np.linalg.norm(rim_pixels - b_vec, axis=1)
+                    distinct_mask = (d_fill > 46.0) & (d_bg > 48.0)
+                    if np.count_nonzero(distinct_mask) >= max(16, int(len(rim_pixels) * 0.22)):
+                        rim_med = np.median(rim_pixels[distinct_mask], axis=0).astype(np.float32)
+                        dist_to_fill = float(np.linalg.norm(rim_med - f_vec))
+                        dist_to_bg = float(np.linalg.norm(rim_med - b_vec))
+                        seg = b_vec - f_vec
+                        seg_len_sq = float(np.dot(seg, seg))
+                        if seg_len_sq > 1.0:
+                            t_proj = max(0.0, min(1.0, float(np.dot(rim_med - f_vec, seg) / seg_len_sq)))
+                            proj_pt = f_vec + t_proj * seg
+                            perp_dist = float(np.linalg.norm(rim_med - proj_pt))
+                        else:
+                            perp_dist = dist_to_fill
+                        if dist_to_fill > 46.0 and dist_to_bg > 48.0 and perp_dist > 22.0:
+                            rim_hex = rgb_tuple_to_hex((int(round(rim_med[0])), int(round(rim_med[1])), int(round(rim_med[2]))))
+
+                # Detect genuine drop shadow (+2..+4, +2..+4)
+                has_shadow = False
+                if actual_ink_h >= 16 and ch > 10 and cw > 10:
+                    bg_lum = 0.299 * float(local_bg[0]) + 0.587 * float(local_bg[1]) + 0.114 * float(local_bg[2])
+                    shifted = np.zeros_like(ink_2d)
+                    for off in (2, 3, 4):
+                        if off < ch and off < cw:
+                            shifted[off:, off:] = np.maximum(shifted[off:, off:], ink_2d[:-off, :-off])
+                    shadow_zone = (shifted > 0) & (ink_2d == 0)
+                    if np.count_nonzero(shadow_zone) >= 18:
+                        sz_pixels = crop[shadow_zone].astype(np.float32)
+                        sz_lums = 0.299 * sz_pixels[:, 0] + 0.587 * sz_pixels[:, 1] + 0.114 * sz_pixels[:, 2]
+                        if float(np.mean((bg_lum - sz_lums) > 26.0)) >= 0.42:
+                            has_shadow = True
+
+                # Exact baseline & cap-height from horizontal ink row histogram (immune to brackets '[', ']', '(', '/', and descenders 'gjpqy'!)
+                row_sums = np.sum(crop_tight_ink > 0, axis=1)
+                max_row = float(row_sums.max()) if len(row_sums) > 0 else 0.0
+                dense_rows = np.where(row_sums >= max(2.0, max_row * 0.32))[0]
+                if len(dense_rows) >= 3:
+                    body_top_rel = int(dense_rows[0])
+                    body_bot_rel = int(dense_rows[-1])
+                    # Use lower dense body row as exact optical baseline when descenders/brackets exist below it
+                    cap_h_px = max(3, body_bot_rel - body_top_rel + 1)
+                    baseline_rel = body_bot_rel
+                else:
+                    cap_h_px = actual_ink_h
+                    baseline_rel = actual_ink_h - 1
+
+                core_ink_2d = dists_2d[ink_y0 : ink_y1 + 1, ink_x0 : ink_x1 + 1] > max(28.0, float(np.percentile(dists_2d, 70)))
+                ink_ratio = float(np.count_nonzero(core_ink_2d)) / max(1, actual_ink_h * actual_ink_w)
+                has_lower = any(c.islower() for c in txt_clean)
+                is_upper_line = txt_clean.isupper() or (not has_lower)
+                has_descender = (not is_upper_line) and any(c in "gjpqy" for c in txt_clean)
+
+                if is_upper_line:
+                    cap_font_size_pt = min(cap_h_px * sy * 1.38, actual_ink_h * sy * 1.40)
+                elif has_descender:
+                    cap_font_size_pt = max(cap_h_px * sy * 1.32, actual_ink_h * sy * 1.08)
+                else:
+                    cap_font_size_pt = max(cap_h_px * sy * 1.32, actual_ink_h * sy * 1.18)
+                cap_font_size_pt = max(5.5, min(72.0, cap_font_size_pt))
+
+                target_w_pt = actual_ink_w * sx
+                aspect_per_char = target_w_pt / max(1.0, len(txt_clean) * cap_font_size_pt)
+                is_bold = (
+                    ink_ratio >= (0.24 if (not is_upper_line and actual_ink_h >= 12) else 0.30)
+                    or (is_upper_line and cap_font_size_pt >= 11.0)
+                    or ("[" in txt_clean and len(txt_clean) < 35 and not is_upper_line and ink_ratio >= 0.22)
+                )
+                is_italic = False
+
+                low_txt = txt_clean.lower()
+                # Check stroke serif hints on larger text
+                high_contrast_serif = False
+                if actual_ink_h >= 14:
+                    h_open = cv2.morphologyEx(crop_tight_ink, cv2.MORPH_OPEN, np.ones((1, max(3, actual_ink_h // 6)), np.uint8))
+                    v_open = cv2.morphologyEx(crop_tight_ink, cv2.MORPH_OPEN, np.ones((max(3, actual_ink_h // 6), 1), np.uint8))
+                    h_cnt = float(np.count_nonzero(h_open))
+                    v_cnt = float(np.count_nonzero(v_open))
+                    if v_cnt > 10 and (h_cnt / max(1.0, v_cnt)) < 0.44:
+                        high_contrast_serif = True
+
+                # Multi-font classification: Script vs Impact/Condensed Header vs Serif vs Sans-Serif
+                is_script = ("signature" in low_txt and len(txt_clean) <= 16 and not is_upper_line)
+                is_condensed_display = is_upper_line and (aspect_per_char < 0.46 or (len(txt_clean) >= 24 and cap_font_size_pt >= 13.0 and aspect_per_char < 0.56))
+                serif_body_cue = (not is_upper_line) and any(
+                    ph in low_txt for ph in (
+                        "certify", "indigene", "ancestral", "father", "mother", "issued",
+                        "consequently", "accorded", "local government area", "traced", "natively",
+                        "state of nigeria", "his/her", "located", "citizen", "compound",
+                    )
+                )
+                serif_title_cue = (not is_condensed_display) and (
+                    ("certificate of" in low_txt and aspect_per_char >= 0.46) or ("this is to certify" in low_txt)
+                )
+                is_serif = (not is_script) and (not is_condensed_display) and (
+                    serif_body_cue or serif_title_cue or (high_contrast_serif and not is_upper_line)
+                )
+
+                if is_script:
+                    base_fam = "Segoe Script"
+                    is_italic = True
+                elif is_condensed_display:
+                    base_fam = "Impact" if (ink_ratio >= 0.30 and cap_font_size_pt >= 18.0 and aspect_per_char < 0.56) else "Arial Narrow"
+                elif is_serif:
+                    base_fam = "Georgia" if (cap_font_size_pt >= 18.0 or serif_title_cue) else "Times New Roman"
+                else:
+                    # Also pick Arial Narrow for narrow sans labels so lines never widen past their column!
+                    base_fam = "Arial Narrow" if aspect_per_char < 0.48 else "Arial"
+
+                font_fam = resolve_font_name(base_fam, options.font_overrides)
+                font_size_pt = round(cap_font_size_pt, 2)
+
+                # Compare effective rendered Base-14/Arial/Times width so PyMuPDF, Chrome, and CorelDRAW never overflow!
+                is_serif_fam = any(s in font_fam.lower() for s in ("times", "georgia", "serif"))
+                metric_ref_fam = "Times New Roman" if is_serif_fam else ("Arial" if font_fam in ("Impact", "Arial Narrow") else font_fam)
+                render_w = _measure_text_width_pt(metric_ref_fam, is_bold, is_italic, txt_clean, font_size_pt)
+
+                kx_stretch = 1.0
+                ls_val = 0.0
+                if target_w_pt > 8.0 and render_w > 1.0:
+                    ratio = target_w_pt / render_w
+                    if not is_condensed_display and not is_upper_line and (ratio < 0.96 or ratio > 1.04):
+                        # Fit proportional serif/sans body text directly via font-size so width AND height match with zero horizontal distortion!
+                        unit_w = _measure_text_width_pt(metric_ref_fam, is_bold, is_italic, txt_clean, 1.0)
+                        if unit_w > 0.1:
+                            ideal_fs = target_w_pt / unit_w
+                            min_body_fs = max(5.5, cap_font_size_pt * 0.78)
+                            max_body_fs = min(72.0, cap_font_size_pt * 1.25)
+                            font_size_pt = round(max(min_body_fs, min(max_body_fs, ideal_fs)), 2)
+                            render_w = _measure_text_width_pt(metric_ref_fam, is_bold, is_italic, txt_clean, font_size_pt)
+                            ratio = target_w_pt / max(1.0, render_w)
+                    if ratio < 0.94 or ratio > 1.12:
+                        # Use horizontal scale transform for condensed display headers / remaining fine width match
+                        kx_stretch = max(0.42, min(1.22, ratio))
+                    elif ratio < 1.0 and len(txt_clean) >= 3:
+                        ls_val = max(-font_size_pt * 0.04, (target_w_pt - render_w) / max(1, len(txt_clean) - 1))
+
+                if font_fam == "Georgia":
+                    font_stack = "'Georgia', 'Times New Roman', serif"
+                elif font_fam == "Times New Roman":
+                    font_stack = "'Times New Roman', Georgia, serif"
+                elif font_fam in ("Impact", "Arial Narrow"):
+                    # Keep Arial primary when using horizontal matrix squeeze so PyMuPDF/CorelDRAW advance widths stay 1:1!
+                    if abs(kx_stretch - 1.0) > 0.04:
+                        font_stack = "Arial, Helvetica, sans-serif"
+                    elif font_fam == "Impact":
+                        font_stack = "Impact, 'Arial Narrow', Arial, sans-serif"
+                    else:
+                        font_stack = "'Arial Narrow', Arial, sans-serif"
+                elif font_fam == "Segoe Script":
+                    font_stack = "'Segoe Script', 'Brush Script MT', cursive, serif"
+                else:
+                    font_stack = f"'{html_lib.escape(font_fam)}', Arial, sans-serif" if font_fam != "Arial" else "Arial, Helvetica, sans-serif"
+
+                tx_raw = (x0 + ink_x0) * sx - min(2.2, font_size_pt * 0.045)
+                tx = round(max(0.0, tx_raw), 2)
+                baseline_px = float(y0 + ink_y0 + baseline_rel)
+                ty = round(baseline_px * sy, 2)
+
+                # Record font metadata for Studio Inspector
+                if font_fam not in font_map:
+                    installed, _ = is_font_installed(font_fam)
+                    font_map[font_fam] = {
+                        "name": font_fam,
+                        "raw_names": set(),
+                        "installed": installed,
+                        "suggested_fallback": suggest_fallback_font(font_fam),
+                        "styles": set(),
+                        "sizes_pt": set(),
+                    }
+                f_entry = font_map[font_fam]
+                f_entry["raw_names"].add(base_fam)
+                if is_bold:
+                    f_entry["styles"].add("bold")
+                if is_italic:
+                    f_entry["styles"].add("italic")
+                f_entry["sizes_pt"].add(round(font_size_pt, 1))
+
+                text_blocks.append({
+                    "x0_pt": tx,
+                    "y0_pt": round((y0 + ink_y0) * sy, 2),
+                    "x1_pt": round((x0 + ink_x1) * sx, 2),
+                    "y1_pt": round((y0 + ink_y1) * sy, 2),
+                    "tx": tx,
+                    "ty": ty,
+                    "text": txt_clean,
+                    "font_family": font_fam,
+                    "font_stack": font_stack,
+                    "font_size_pt": font_size_pt,
+                    "bold": is_bold,
+                    "italic": is_italic,
+                    "color": ink_hex,
+                    "rim_hex": rim_hex,
+                    "erode_k": erode_k,
+                    "has_shadow": has_shadow,
+                    "heavy_display_fill": bool(base_fam == "Impact" and font_stack.startswith("Arial")),
+                    "letter_spacing": ls_val,
+                    "kx_stretch": kx_stretch,
+                    "local_bg_hex": rgb_tuple_to_hex((int(local_bg[0]), int(local_bg[1]), int(local_bg[2]))),
+                })
+        except Exception:
+            pass
+
+    text_palette, bg_palette = _cluster_dominant_palette(arr_rgb, ocr_color_weights, edge_bg)
+    fonts_list: List[FontFingerprint] = []
+    for fdata in sorted(font_map.values(), key=lambda x: (-len(x["sizes_pt"]), x["name"].lower())):
+        fonts_list.append(
+            FontFingerprint(
+                name=fdata["name"],
+                raw_names=sorted(fdata["raw_names"]),
+                installed=fdata["installed"],
+                suggested_fallback=fdata["suggested_fallback"],
+                styles=sorted(fdata["styles"]),
+                sizes_pt=sorted(fdata["sizes_pt"]),
+            )
+        )
+    if not fonts_list:
+        installed, _ = is_font_installed("Arial")
+        fonts_list.append(
+            FontFingerprint(
+                name="Arial",
+                raw_names=["Raster Artwork"],
+                installed=installed,
+                suggested_fallback="Arial",
+                styles=[],
+                sizes_pt=[12.0],
+            )
+        )
+
+    fingerprint = DocumentFingerprint(
+        fonts=fonts_list,
+        text_colors=text_palette,
+        background_colors=bg_palette,
+        has_page_background=edge_bg != "#FFFFFF",
+        page_background_color=edge_bg,
+        has_images=True,
+        has_tables=False,
+    )
+
+    return {
+        "work_img": work_img,
+        "arr_rgb": arr_rgb,
+        "img_w": img_w,
+        "img_h": img_h,
+        "sx": sx,
+        "sy": sy,
+        "edge_bg": edge_bg,
+        "bg_rgb": bg_rgb,
+        "text_blocks": text_blocks,
+        "text_ink_mask": text_ink_mask,
+        "fingerprint": fingerprint,
+    }
+
+
 def decompose_raster_to_editable_svg(
     img: Image.Image,
     page_w: float,
@@ -221,372 +901,258 @@ def decompose_raster_to_editable_svg(
     options: Optional[ConversionOptions] = None,
 ) -> str:
     """
-    Decompose a bitmap image or scanned PDF page into flat, UNGROUPED, independently
-    pickable CorelDRAW objects directly inside <svg> (no <g> wrappers):
-    1. Page background <rect>
-    2. Separate graphic objects (border frame, coat-of-arms crest, wax seal, stamp, etc.)
-       either as transparent-RGBA cropped objects (exact/flow) or vector <path>s (ocr)
-    3. Standalone geometric vector <rect> boxes and <line> rules
-    4. Standalone editable <text> elements with restored spaces, bold, color, and spacing
+    Convert any raster image or scanned page into a 4-layer CorelDRAW-ready editable SVG:
+      - Layer_1_Background_And_Watermarks
+      - Layer_2_Borders_And_Artwork
+      - Layer_3_Shapes_And_Lines
+      - Layer_4_Editable_Text
+    All layers preserve 1:1 visual appearance while keeping every text, shape, border, and watermark editable.
     """
     options = options or ConversionOptions()
     mode = (mode or "flow").lower()
-    rgb_full = img.convert("RGB")
-    if max(rgb_full.size) > 1500:
-        rgb_img = rgb_full.copy()
-        rgb_img.thumbnail((1500, 1500), Image.Resampling.LANCZOS)
-    else:
-        rgb_img = rgb_full
 
-    img_w, img_h = max(1, rgb_img.width), max(1, rgb_img.height)
-    sx = page_w / img_w
-    sy = page_h / img_h
+    info = analyze_raster_typography(img, page_w, page_h, options=options, run_ocr=True)
+    arr_rgb: np.ndarray = info["arr_rgb"]
+    img_w: int = info["img_w"]
+    img_h: int = info["img_h"]
+    sx: float = info["sx"]
+    sy: float = info["sy"]
+    edge_bg: str = info["edge_bg"]
+    bg_rgb: np.ndarray = info["bg_rgb"]
+    text_blocks: List[Dict[str, Any]] = info["text_blocks"]
+    text_ink_mask: np.ndarray = info["text_ink_mask"]
 
-    edge_bg = _sample_edge_bg(rgb_img)
-    bg_rgb = np.array([int(edge_bg[i : i + 2], 16) for i in (1, 3, 5)], dtype=np.int16)
+    # Clean foreground image used for shape & artwork detection (with text ink cleanly removed)
+    work_rgb = arr_rgb.copy()
+    if np.any(text_ink_mask > 0):
+        work_bgr = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2BGR)
+        work_rgb = cv2.cvtColor(cv2.inpaint(work_bgr, text_ink_mask, 2, cv2.INPAINT_TELEA), cv2.COLOR_BGR2RGB)
 
-    arr_rgb = np.asarray(rgb_img, dtype=np.uint8)
-    clean_rgb = arr_rgb.copy()
-
-    # 1. Extract horizontal text via RapidOCR and erase cleanly from working canvas
-    text_elements: List[str] = []
-    text_mask = np.zeros((img_h, img_w), dtype=np.uint8)
-
-    if options.auto_ocr or mode in ("ocr", "flow", "exact"):
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-            ocr = RapidOCR()
-            res, _ = ocr(arr_rgb)
-            if res:
-                for item in res:
-                    box, txt, conf = item
-                    raw_txt = str(txt or "").strip()
-                    if not raw_txt or float(conf) < 0.42:
-                        continue
-
-                    dx = float(box[1][0]) - float(box[0][0])
-                    dy = float(box[1][1]) - float(box[0][1])
-                    if abs(math.degrees(math.atan2(dy, dx))) > 10.0:
-                        continue
-
-                    xs = [int(round(float(pt[0]))) for pt in box]
-                    ys = [int(round(float(pt[1]))) for pt in box]
-                    x0, y0 = max(0, min(xs)), max(0, min(ys))
-                    x1, y1 = min(img_w - 1, max(xs)), min(img_h - 1, max(ys))
-                    bw, bh = x1 - x0, y1 - y0
-                    if bw < 4 or bh < 4:
-                        continue
-
-                    txt_clean = restore_ocr_spaces(raw_txt)
-                    crop = arr_rgb[y0 : y1 + 1, x0 : x1 + 1]
-                    ch, cw = crop.shape[:2]
-                    border = np.vstack([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]]).astype(np.int16)
-                    local_bg = np.median(border, axis=0)
-                    border_std = float(np.mean(np.std(border, axis=0)))
-                    dists_2d = np.linalg.norm(crop.astype(np.int16) - local_bg, axis=2)
-
-                    thresh = max(18.0, float(np.percentile(dists_2d, 56)))
-                    ink_2d = (dists_2d > thresh).astype(np.uint8) * 255
-                    if not np.any(ink_2d):
-                        continue
-
-                    ink_ys, ink_xs = np.where(ink_2d > 0)
-                    if len(ink_ys) == 0:
-                        continue
-                    ink_y0, ink_y1 = int(ink_ys.min()), int(ink_ys.max())
-                    ink_x0, ink_x1 = int(ink_xs.min()), int(ink_xs.max())
-                    actual_ink_h = max(3, ink_y1 - ink_y0 + 1)
-                    actual_ink_w = max(3, ink_x1 - ink_x0 + 1)
-
-                    k_px = max(3, min(13, int(round(bh * 0.18)) | 1))
-                    ink_dilated = cv2.dilate(ink_2d, np.ones((k_px, k_px), np.uint8), iterations=1)
-                    text_mask[y0 : y1 + 1, x0 : x1 + 1] = np.maximum(
-                        text_mask[y0 : y1 + 1, x0 : x1 + 1], ink_dilated
-                    )
-
-                    # Cleanly erase text on working canvas (zero smudge on uniform background!)
-                    if mode in ("flow", "ocr"):
-                        if border_std < 22.0:
-                            sub_clean = clean_rgb[y0 : y1 + 1, x0 : x1 + 1]
-                            sub_clean[ink_dilated > 0] = np.clip(local_bg, 0, 255).astype(np.uint8)
-                        else:
-                            # Textured region: run localized fast inpaint
-                            pad = 4
-                            px0, py0 = max(0, x0 - pad), max(0, y0 - pad)
-                            px1, py1 = min(img_w - 1, x1 + pad), min(img_h - 1, y1 + pad)
-                            sub_bgr = cv2.cvtColor(clean_rgb[py0 : py1 + 1, px0 : px1 + 1], cv2.COLOR_RGB2BGR)
-                            sub_msk = text_mask[py0 : py1 + 1, px0 : px1 + 1]
-                            inpainted = cv2.inpaint(sub_bgr, sub_msk, max(2, int(bh * 0.10)), cv2.INPAINT_TELEA)
-                            clean_rgb[py0 : py1 + 1, px0 : px1 + 1] = cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
-
-                    # Sample crisp ink fill color from high-contrast core pixels (not anti-aliased edge)
-                    high_contrast = crop[dists_2d > max(26.0, float(np.percentile(dists_2d, 85)))]
-                    erode_k = max(2, int(round(actual_ink_h * 0.10)))
-                    core_mask = cv2.erode(ink_2d, np.ones((erode_k, erode_k), np.uint8), iterations=1)
-                    rim_mask = cv2.subtract(ink_2d, core_mask)
-
-                    if len(high_contrast) > 0:
-                        fill_med = np.median(high_contrast, axis=0).astype(int)
-                    elif np.any(core_mask > 0):
-                        fill_med = np.median(crop[core_mask > 0], axis=0).astype(int)
-                    else:
-                        fill_med = np.array([15, 23, 42], dtype=int)
-                    fill_rgb = fill_med.astype(np.int16)
-                    ink_hex = rgb_tuple_to_hex((int(fill_med[0]), int(fill_med[1]), int(fill_med[2])))
-
-                    # Detect genuine colored outline on rim_mask (ignore simple anti-aliasing along fill<->bg line)
-                    rim_hex: Optional[str] = None
-                    if actual_ink_h >= 16 and np.count_nonzero(core_mask) >= 24 and np.count_nonzero(rim_mask) >= 16:
-                        rim_pixels = crop[rim_mask > 0].astype(np.float32)
-                        f_vec = fill_rgb.astype(np.float32)
-                        b_vec = local_bg.astype(np.float32)
-                        d_fill = np.linalg.norm(rim_pixels - f_vec, axis=1)
-                        d_bg = np.linalg.norm(rim_pixels - b_vec, axis=1)
-                        distinct_mask = (d_fill > 36.0) & (d_bg > 36.0)
-                        if np.count_nonzero(distinct_mask) >= max(12, int(len(rim_pixels) * 0.16)):
-                            rim_med = np.median(rim_pixels[distinct_mask], axis=0).astype(np.float32)
-                            dist_to_fill = float(np.linalg.norm(rim_med - f_vec))
-                            dist_to_bg = float(np.linalg.norm(rim_med - b_vec))
-                            seg = b_vec - f_vec
-                            seg_len_sq = float(np.dot(seg, seg))
-                            if seg_len_sq > 1.0:
-                                t_proj = max(0.0, min(1.0, float(np.dot(rim_med - f_vec, seg) / seg_len_sq)))
-                                proj_pt = f_vec + t_proj * seg
-                                perp_dist = float(np.linalg.norm(rim_med - proj_pt))
-                            else:
-                                perp_dist = dist_to_fill
-                            if dist_to_fill > 36.0 and dist_to_bg > 38.0 and perp_dist > 16.0:
-                                rim_hex = rgb_tuple_to_hex((int(round(rim_med[0])), int(round(rim_med[1])), int(round(rim_med[2]))))
-
-                    # Detect drop shadow pixels shifted (+2..+5, +2..+5) from ink_2d
-                    has_shadow = False
-                    if actual_ink_h >= 14 and ch > 8 and cw > 8:
-                        bg_lum = 0.299 * float(local_bg[0]) + 0.587 * float(local_bg[1]) + 0.114 * float(local_bg[2])
-                        shifted = np.zeros_like(ink_2d)
-                        for off in (2, 3, 4):
-                            if off < ch and off < cw:
-                                shifted[off:, off:] = np.maximum(shifted[off:, off:], ink_2d[:-off, :-off])
-                        shadow_zone = (shifted > 0) & (ink_2d == 0)
-                        if np.count_nonzero(shadow_zone) >= 16:
-                            sz_pixels = crop[shadow_zone].astype(np.float32)
-                            sz_lums = 0.299 * sz_pixels[:, 0] + 0.587 * sz_pixels[:, 1] + 0.114 * sz_pixels[:, 2]
-                            darker_frac = float(np.mean((bg_lum - sz_lums) > 22.0))
-                            if darker_frac >= 0.35:
-                                has_shadow = True
-
-                    # Tight ink-bounds metrics & cap-height font size
-                    ink_crop = ink_2d[ink_y0 : ink_y1 + 1, ink_x0 : ink_x1 + 1]
-                    core_ink_2d = (dists_2d[ink_y0 : ink_y1 + 1, ink_x0 : ink_x1 + 1] > max(28.0, float(np.percentile(dists_2d, 70))))
-                    ink_ratio = float(np.count_nonzero(core_ink_2d)) / max(1, actual_ink_h * actual_ink_w)
-                    has_lower = any(c.islower() for c in txt_clean)
-                    is_upper_line = txt_clean.isupper() or (not has_lower)
-                    has_descender = (not is_upper_line) and any(c in "gjpqy" for c in txt_clean)
-
-                    if is_upper_line:
-                        cap_font_size_pt = actual_ink_h * sy * 1.32
-                    elif has_descender:
-                        cap_font_size_pt = actual_ink_h * sy * 1.02
-                    else:
-                        cap_font_size_pt = actual_ink_h * sy * 1.12
-                    cap_font_size_pt = max(5.5, cap_font_size_pt)
-                    font_size_pt = round(cap_font_size_pt, 2)
-
-                    # Classify serif vs display heavy sans vs condensed vs sans
-                    is_bold = (ink_ratio >= 0.32) or (is_upper_line and actual_ink_h * sy >= 14.0) or ("[" in txt_clean)
-                    avg_char_w = actual_ink_w / max(1, len(txt_clean))
-                    target_w_pt = actual_ink_w * sx
-
-                    low_txt = txt_clean.lower()
-                    serif_phrase = (
-                        any(ph in low_txt for ph in ("certificate of", "this is to certify", "of origin", "hereby certify", "in witness"))
-                        and "certificate no" not in low_txt
-                    )
-                    high_contrast_serif = False
-                    if actual_ink_h >= 14 and not serif_phrase:
-                        h_open = cv2.morphologyEx(ink_crop, cv2.MORPH_OPEN, np.ones((1, max(3, actual_ink_h // 6)), np.uint8))
-                        v_open = cv2.morphologyEx(ink_crop, cv2.MORPH_OPEN, np.ones((max(3, actual_ink_h // 6), 1), np.uint8))
-                        h_cnt = float(np.count_nonzero(h_open))
-                        v_cnt = float(np.count_nonzero(v_open))
-                        if v_cnt > 10 and (h_cnt / max(1.0, v_cnt)) < 0.42 and rim_hex is not None:
-                            high_contrast_serif = True
-
-                    is_serif = serif_phrase or high_contrast_serif or (rim_hex is not None and is_upper_line)
-                    is_heavy_display = (not is_serif) and is_upper_line and (ink_ratio >= 0.34) and (cap_font_size_pt >= 18.0)
-                    est_wide = font_size_pt * max(1, len(txt_clean)) * (0.58 if is_bold else 0.51)
-                    is_condensed = (not is_serif) and (not is_heavy_display) and (
-                        avg_char_w < actual_ink_h * 0.44 or est_wide > target_w_pt * 1.10
-                    )
-
-                    upper_frac = sum(1 for c in txt_clean if c.isupper()) / max(1, sum(1 for c in txt_clean if c.isalpha()))
-                    if is_serif:
-                        font_fam = resolve_font_name("Georgia", options.font_overrides)
-                        font_stack = f"'{html_lib.escape(font_fam)}', Georgia, 'Times New Roman', serif"
-                        est_char_factor = 0.58 if is_bold else 0.50
-                    elif is_heavy_display:
-                        font_fam = resolve_font_name("Arial Black", options.font_overrides)
-                        font_stack = f"'{html_lib.escape(font_fam)}', 'Arial Black', Impact, Arial, sans-serif"
-                        est_char_factor = 0.64
-                    elif is_condensed:
-                        font_fam = resolve_font_name("Arial Narrow", options.font_overrides)
-                        font_stack = f"'{html_lib.escape(font_fam)}', 'Arial Narrow', Arial, sans-serif"
-                        est_char_factor = (0.52 if upper_frac > 0.35 else 0.48) if is_bold else 0.44
-                    else:
-                        font_fam = resolve_font_name("Arial", options.font_overrides)
-                        font_stack = f"{html_lib.escape(font_fam)}, Arial, sans-serif"
-                        est_char_factor = (0.60 if upper_frac > 0.45 else 0.56) if is_bold else 0.50
-
-                    # Keep uppercase display lines >= 0.88x cap height; fit long mixed-case body lines cleanly inside box width
-                    est_w_pt = font_size_pt * max(1, len(txt_clean)) * est_char_factor
-                    min_ratio = 0.88 if (is_upper_line and len(txt_clean) <= 28) else (0.60 if len(txt_clean) > 35 else 0.72)
-                    min_allowed_pt = max(4.5, cap_font_size_pt * min_ratio)
-                    if target_w_pt > 12 and est_w_pt > target_w_pt * 1.02:
-                        scaled_pt = font_size_pt * (target_w_pt / est_w_pt)
-                        font_size_pt = round(max(min_allowed_pt, scaled_pt), 2)
-                        est_w_pt = font_size_pt * max(1, len(txt_clean)) * est_char_factor
-
-                    tx = round((x0 + ink_x0) * sx, 2)
-                    baseline_px = (y0 + ink_y1) - (actual_ink_h * 0.16 if has_descender else 0.0)
-                    ty = round(baseline_px * sy, 2)
-
-                    ls_attr = ""
-                    if len(txt_clean) >= 4:
-                        if est_w_pt > target_w_pt * 1.02:
-                            ls_val = max(-font_size_pt * 0.06, (target_w_pt - est_w_pt) / max(1, len(txt_clean) - 1))
-                            if ls_val <= -0.15:
-                                ls_attr = f' letter-spacing="{ls_val:.2f}"'
-                        elif target_w_pt > est_w_pt * 1.08:
-                            ls_val = min(font_size_pt * 0.35, (target_w_pt - est_w_pt) / max(1, len(txt_clean) - 1))
-                            if ls_val >= 0.25:
-                                ls_attr = f' letter-spacing="{ls_val:.2f}"'
-
-                    weight_attr = ' font-weight="bold"' if is_bold else ""
-                    opacity_attr = ' fill-opacity="0"' if mode == "exact" else ""
-                    esc_txt = html_lib.escape(txt_clean)
-
-                    if mode != "exact":
-                        if has_shadow:
-                            text_elements.append(
-                                f'  <text x="{tx + 1.2:.2f}" y="{ty + 1.2:.2f}" font-family="{font_stack}"{weight_attr} '
-                                f'font-size="{font_size_pt}" fill="#000000" fill-opacity="0.22"{ls_attr}>{esc_txt}</text>'
-                            )
-                        if rim_hex:
-                            stroke_w = max(0.8, min(font_size_pt * 0.14, erode_k * sx * 1.8))
-                            text_elements.append(
-                                f'  <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr} '
-                                f'font-size="{font_size_pt}" fill="none" stroke="{rim_hex}" '
-                                f'stroke-width="{stroke_w:.2f}" stroke-linejoin="round"{ls_attr}>{esc_txt}</text>'
-                            )
-
-                    text_elements.append(
-                        f'  <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr} '
-                        f'font-size="{font_size_pt}" fill="{ink_hex}"{ls_attr}{opacity_attr}>{esc_txt}</text>'
-                    )
-        except Exception:
-            pass
-
-    svg_parts: List[str] = [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
-        f'version="1.1" width="{page_w:.2f}" height="{page_h:.2f}" viewBox="0 0 {page_w:.2f} {page_h:.2f}">',
-    ]
-
-    if options.preserve_background:
-        svg_parts.append(
-            f'  <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg}"/>'
-        )
-
-    if mode == "exact":
-        # Exact mode: crisp untouched image + geometric boxes/lines + invisible selectable text overlay
-        buf = io.BytesIO()
-        rgb_full.save(buf, format="PNG")
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        svg_parts.append(
-            f'  <image id="Original_Artwork" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" '
-            f'xlink:href="data:image/png;base64,{b64}"/>'
-        )
-        for te in text_elements:
-            svg_parts.append(te)
-        svg_parts.append("</svg>")
-        return "\n".join(svg_parts)
-
-    # 2. Separate geometric vector <rect> boxes & <line> rules from clean_rgb
-    vector_elements: List[str] = []
+    # -------------------------------------------------------------------------
+    # Layer 3: Native Vector Shapes & Lines (Solid + Dashed Rectangles, Circles, Rules)
+    # -------------------------------------------------------------------------
+    layer3_shapes: List[str] = []
     geom_erase_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    seen_rects: List[Tuple[int, int, int, int]] = []
+
     try:
-        gray = cv2.cvtColor(clean_rgb, cv2.COLOR_RGB2GRAY)
-        # Detect thin rectangular frames (e.g. Passport Photograph box)
-        edges = cv2.Canny(gray, 55, 150)
-        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        # Use foreground delta mask (>26 from page bg) so faint guilloche security lines don't drown out real shapes/boxes!
+        work_bg_delta = np.linalg.norm(work_rgb.astype(np.int16) - bg_rgb, axis=2)
+        fg_stroke_bin = (work_bg_delta > 26.0).astype(np.uint8) * 255
+        fg_stroke_bin[text_ink_mask > 0] = 0
+
+        gray = cv2.cvtColor(work_rgb, cv2.COLOR_RGB2GRAY)
+        edges_raw = cv2.Canny(gray, 22, 80)
+        edges_raw[work_bg_delta <= 20.0] = 0
+        # Combine edges + foreground stroke binary & close dash gaps (up to 13px) so dashed boxes link cleanly!
+        shape_bin = np.maximum(edges_raw, fg_stroke_bin)
+        edges_closed = cv2.morphologyEx(shape_bin, cv2.MORPH_CLOSE, np.ones((1, 13), np.uint8))
+        edges_closed = cv2.morphologyEx(edges_closed, cv2.MORPH_CLOSE, np.ones((13, 1), np.uint8))
+
+        contours, _ = cv2.findContours(edges_closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        cand_rects: List[Tuple[int, int, int, int]] = []
         for cnt in contours:
             area = cv2.contourArea(cnt)
-            if area < (img_w * img_h) * 0.004 or area > (img_w * img_h) * 0.45:
+            if area < (img_w * img_h) * 0.004 or area > (img_w * img_h) * 0.85:
                 continue
             peri = cv2.arcLength(cnt, True)
-            approx = cv2.approxPolyDP(cnt, 0.02 * peri, True)
+            approx = cv2.approxPolyDP(cnt, 0.025 * peri, True)
             if len(approx) == 4 and cv2.isContourConvex(approx):
                 rx, ry, rw, rh = cv2.boundingRect(approx)
-                # Ensure it's hollow (interior mostly matches background) rather than solid photo
-                inner = clean_rgb[ry + 6 : max(ry + 7, ry + rh - 6), rx + 6 : max(rx + 7, rx + rw - 6)]
-                if inner.size > 0:
-                    inner_diff = float(np.mean(np.linalg.norm(inner.astype(np.int16) - bg_rgb, axis=2)))
-                    if inner_diff < 22.0:
-                        top_px = clean_rgb[ry + 1, rx + rw // 2]
-                        st_hex = rgb_tuple_to_hex((int(top_px[0]), int(top_px[1]), int(top_px[2])))
-                        if not is_near_white(st_hex, threshold=230):
-                            vector_elements.append(
-                                f'  <rect x="{rx * sx:.2f}" y="{ry * sy:.2f}" width="{rw * sx:.2f}" height="{rh * sy:.2f}" '
-                                f'fill="none" stroke="{st_hex}" stroke-width="1.0"/>'
-                            )
-                            cv2.rectangle(geom_erase_mask, (rx, ry), (rx + rw, ry + rh), 255, 4)
+                if rw >= 16 and rh >= 16:
+                    cand_rects.append((rx, ry, rw, rh))
 
-        # Detect crisp horizontal/vertical signature or form rules
-        edges_clean = edges.copy()
-        edges_clean[geom_erase_mask > 0] = 0
+        # Sort smallest-to-largest first (so nested inner boxes aren't swallowed by huge outer border unless distinct)
+        cand_rects.sort(key=lambda r: r[2] * r[3])
+        for rx, ry, rw, rh in cand_rects:
+            # Skip duplicates of the exact same box edge (inner vs outer 2px wall)
+            is_dup = False
+            for ox, oy, ow, oh in seen_rects:
+                if abs(rx - ox) <= 6 and abs(ry - oy) <= 6 and abs(rw - ow) <= 12 and abs(rh - oh) <= 12:
+                    is_dup = True
+                    break
+            if is_dup:
+                continue
+
+            # Ignore outer decorative frame borders (> 68% page area) so Layer_2 preserves their ornate guilloche pattern!
+            if (rw * rh) > (img_w * img_h) * 0.68:
+                continue
+
+            # Ensure interior is clean / hollow (paper-like) rather than a solid photo crest
+            pad_in = max(5, min(14, min(rw, rh) // 5))
+            inner = work_rgb[ry + pad_in : max(ry + pad_in + 1, ry + rh - pad_in), rx + pad_in : max(rx + pad_in + 1, rx + rw - pad_in)]
+            if inner.size == 0:
+                continue
+            inner_diff = float(np.mean(np.linalg.norm(inner.astype(np.int16) - bg_rgb, axis=2)))
+            if inner_diff > 24.0:
+                continue
+
+            # Sample top/bottom perimeter picking the highest-contrast pixel across 4px band (keeps thin strokes dark, never averaged with paper)
+            def _crisp_band_sample(band: np.ndarray, axis: int) -> np.ndarray:
+                b_delta = np.linalg.norm(band.astype(np.int16) - bg_rgb, axis=2)
+                idx_max = np.argmax(b_delta, axis=axis)
+                if axis == 0:
+                    return band[idx_max, np.arange(band.shape[1])]
+                return band[np.arange(band.shape[0]), idx_max]
+
+            top_band = work_rgb[max(0, ry - 1) : min(img_h, ry + 3), rx : rx + rw]
+            bot_band = work_rgb[max(0, ry + rh - 3) : min(img_h, ry + rh + 2), rx : rx + rw]
+            top_line = _crisp_band_sample(top_band, 0)
+            ok_top, st_hex, dash_str = _detect_dash_pattern(top_line, bg_rgb, sx)
+            if not ok_top:
+                bot_line = _crisp_band_sample(bot_band, 0)
+                ok_bot, st_hex, dash_str = _detect_dash_pattern(bot_line, bg_rgb, sx)
+                if not ok_bot:
+                    continue
+
+            seen_rects.append((rx, ry, rw, rh))
+            dash_attr = f' stroke-dasharray="{dash_str}"' if dash_str else ""
+            layer3_shapes.append(
+                f'    <rect x="{rx * sx:.2f}" y="{ry * sy:.2f}" width="{rw * sx:.2f}" height="{rh * sy:.2f}" '
+                f'fill="none" stroke="{st_hex}" stroke-width="0.95"{dash_attr}/>'
+            )
+            cv2.rectangle(geom_erase_mask, (rx, ry), (rx + rw, ry + rh), 255, 5)
+
+        # Detect hollow dashed or solid circular seals (e.g., OFFICIAL STAMP / SEAL circle), rejecting false outer border arcs
+        circles = cv2.HoughCircles(
+            cv2.GaussianBlur(gray, (5, 5), 1.0),
+            cv2.HOUGH_GRADIENT,
+            dp=1.2,
+            minDist=max(30, min(img_w, img_h) // 8),
+            param1=90,
+            param2=38,
+            minRadius=max(16, min(img_w, img_h) // 25),
+            maxRadius=min(img_w, img_h) // 6,
+        )
+        if circles is not None:
+            for c in np.round(circles[0, :6]).astype(int):
+                cx_i, cy_i, cr_i = int(c[0]), int(c[1]), int(c[2])
+                if cx_i - cr_i < int(img_w * 0.08) or cy_i - cr_i < int(img_h * 0.06) or cx_i + cr_i >= int(img_w * 0.92) or cy_i + cr_i >= int(img_h * 0.94):
+                    continue
+                # Check hollow interior
+                r_in = max(4, int(cr_i * 0.62))
+                in_patch = work_rgb[cy_i - r_in : cy_i + r_in, cx_i - r_in : cx_i + r_in]
+                if in_patch.size == 0 or float(np.mean(np.linalg.norm(in_patch.astype(np.int16) - bg_rgb, axis=2))) > 20.0:
+                    continue
+                # Verify angular sector edge support (at least 11 of 16 sectors must actually contain ring pixels!)
+                ring_samples = []
+                sectors_hit = 0
+                for sec in range(16):
+                    sec_hit = False
+                    for sub in range(6):
+                        th = (sec * 6 + sub) * (2.0 * np.pi / 96.0)
+                        px_r = int(round(cx_i + cr_i * math.cos(th)))
+                        py_r = int(round(cy_i + cr_i * math.sin(th)))
+                        if 2 <= px_r < img_w - 2 and 2 <= py_r < img_h - 2:
+                            ring_samples.append(work_rgb[py_r, px_r])
+                            # Check 5x5 local neighborhood for foreground pixel
+                            win = work_rgb[py_r - 2 : py_r + 3, px_r - 2 : px_r + 3]
+                            if float(np.max(np.linalg.norm(win.astype(np.int16) - bg_rgb, axis=2))) > 24.0:
+                                sec_hit = True
+                    if sec_hit:
+                        sectors_hit += 1
+                if sectors_hit >= 11 and len(ring_samples) >= 32:
+                    circ_step_pt = (2.0 * math.pi * cr_i * sx) / len(ring_samples)
+                    ok_c, c_hex, c_dash = _detect_dash_pattern(np.asarray(ring_samples, dtype=np.uint8), bg_rgb, circ_step_pt)
+                    if ok_c and c_hex:
+                        dash_attr = f' stroke-dasharray="{c_dash}"' if c_dash else ""
+                        layer3_shapes.append(
+                            f'    <circle cx="{cx_i * sx:.2f}" cy="{cy_i * sy:.2f}" r="{cr_i * sx:.2f}" '
+                            f'fill="none" stroke="{c_hex}" stroke-width="0.90"{dash_attr}/>'
+                        )
+                        cv2.circle(geom_erase_mask, (cx_i, cy_i), cr_i, 255, 5)
+
+        # Detect crisp horizontal/vertical form or signature lines (exclude outer border margins BEFORE slicing top candidates!)
+        edges_for_lines = fg_stroke_bin.copy()
+        edges_for_lines[geom_erase_mask > 0] = 0
+        margin_x = int(img_w * 0.09)
+        margin_y = int(img_h * 0.07)
+        edges_for_lines[:margin_y, :] = 0
+        edges_for_lines[img_h - margin_y :, :] = 0
+        edges_for_lines[:, :margin_x] = 0
+        edges_for_lines[:, img_w - margin_x :] = 0
         lines = cv2.HoughLinesP(
-            edges_clean,
+            edges_for_lines,
             1,
             np.pi / 180,
-            threshold=48,
-            minLineLength=max(26, int(min(img_w, img_h) * 0.05)),
-            maxLineGap=5,
+            threshold=34,
+            minLineLength=max(24, int(min(img_w, img_h) * 0.05)),
+            maxLineGap=8,
         )
+        seen_lines: List[Tuple[int, int, int, int]] = []
         if lines is not None:
-            for ln in lines[:80]:
-                lx1, ly1, lx2, ly2 = [int(v) for v in ln[0]]
-                if abs(ly2 - ly1) <= 2 or abs(lx2 - lx1) <= 2:
-                    mx = max(0, min(img_w - 1, (lx1 + lx2) // 2))
-                    my = max(0, min(img_h - 1, (ly1 + ly2) // 2))
-                    px_c = clean_rgb[my, mx]
-                    stroke_hex = rgb_tuple_to_hex((int(px_c[0]), int(px_c[1]), int(px_c[2])))
-                    if not is_near_white(stroke_hex, threshold=228):
-                        vector_elements.append(
-                            f'  <line x1="{lx1 * sx:.2f}" y1="{ly1 * sy:.2f}" '
-                            f'x2="{lx2 * sx:.2f}" y2="{ly2 * sy:.2f}" '
-                            f'stroke="{stroke_hex}" stroke-width="0.9"/>'
-                        )
-                        cv2.line(geom_erase_mask, (lx1, ly1), (lx2, ly2), 255, 4)
+            raw_lines = np.asarray(lines, dtype=np.int32).reshape(-1, 4)
+            lines_sorted = sorted(
+                raw_lines.tolist(),
+                key=lambda coords: abs(coords[2] - coords[0]) + abs(coords[3] - coords[1]),
+                reverse=True,
+            )
+            for lx1, ly1, lx2, ly2 in lines_sorted[:120]:
+                is_horiz = abs(ly2 - ly1) <= 2
+                is_vert = abs(lx2 - lx1) <= 2
+                if not (is_horiz or is_vert):
+                    continue
+                if lx1 > lx2:
+                    lx1, lx2 = lx2, lx1
+                if ly1 > ly2:
+                    ly1, ly2 = ly2, ly1
+                # Avoid lines hugging outer page guilloche border frame
+                margin_x = int(img_w * 0.09)
+                margin_y = int(img_h * 0.07)
+                if is_horiz and (ly1 < margin_y or ly1 > img_h - margin_y):
+                    continue
+                if is_vert and (lx1 < margin_x or lx1 > img_w - margin_x):
+                    continue
+                dup_l = False
+                for sx1, sy1, sx2, sy2 in seen_lines:
+                    if is_horiz and abs(ly1 - sy1) <= 5 and min(lx2, sx2) >= max(lx1, sx1) - 6:
+                        dup_l = True
+                        break
+                    if is_vert and abs(lx1 - sx1) <= 5 and min(ly2, sy2) >= max(ly1, sy1) - 6:
+                        dup_l = True
+                        break
+                if dup_l:
+                    continue
+                if is_horiz:
+                    band_h = work_rgb[max(0, ly1 - 2) : min(img_h, ly1 + 3), lx1 : lx2 + 1]
+                    b_delta = np.linalg.norm(band_h.astype(np.int16) - bg_rgb, axis=2)
+                    line_samps = band_h[np.argmax(b_delta, axis=0), np.arange(band_h.shape[1])]
+                else:
+                    band_v = work_rgb[ly1 : ly2 + 1, max(0, lx1 - 2) : min(img_w, lx1 + 3)]
+                    b_delta = np.linalg.norm(band_v.astype(np.int16) - bg_rgb, axis=2)
+                    line_samps = band_v[np.arange(band_v.shape[0]), np.argmax(b_delta, axis=1)]
+                ok_l, stroke_hex, l_dash = _detect_dash_pattern(line_samps, bg_rgb, sx if is_horiz else sy)
+                if ok_l and stroke_hex:
+                    seen_lines.append((lx1, ly1, lx2, ly2))
+                    dash_attr = f' stroke-dasharray="{l_dash}"' if l_dash else ""
+                    layer3_shapes.append(
+                        f'    <line x1="{lx1 * sx:.2f}" y1="{ly1 * sy:.2f}" x2="{lx2 * sx:.2f}" y2="{ly2 * sy:.2f}" '
+                        f'stroke="{stroke_hex}" stroke-width="0.90"{dash_attr}/>'
+                    )
+                    cv2.line(geom_erase_mask, (lx1, ly1), (lx2, ly2), 255, 4)
     except Exception:
         pass
 
-    # 3. Segment remaining foreground graphics (border, crest, wax seal, stamps, etc.) into SEPARATE objects
-    bg_dist = np.linalg.norm(clean_rgb.astype(np.int16) - bg_rgb, axis=2)
-    fg_mask = (bg_dist > 14.0).astype(np.uint8) * 255
-    fg_mask[geom_erase_mask > 0] = 0
-    fg_mask[text_mask > 0] = 0
+    # -------------------------------------------------------------------------
+    # Layer 2: Decorative Borders, Crests, Seals, Logos & Signature Artwork
+    # -------------------------------------------------------------------------
+    layer2_artwork: List[str] = []
+    artwork_erase_mask = np.zeros((img_h, img_w), dtype=np.uint8)
 
-    # Gently close micro-gaps within emblems (e.g. crest eagle+shield) without merging distant elements
+    # Separate crisp foreground artwork (>34 delta vs background) from soft watermarks/guilloche texture (8..32 delta)
+    bg_dist = np.linalg.norm(work_rgb.astype(np.int16) - bg_rgb, axis=2)
+    fg_art_mask = (bg_dist > 34.0).astype(np.uint8) * 255
+    fg_art_mask[geom_erase_mask > 0] = 0
+    fg_art_mask[text_ink_mask > 0] = 0
+
     close_k = max(3, min(7, int(round(min(img_w, img_h) * 0.004)) | 1))
-    fg_closed = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, np.ones((close_k, close_k), np.uint8))
-
+    fg_closed = cv2.morphologyEx(fg_art_mask, cv2.MORPH_CLOSE, np.ones((close_k, close_k), np.uint8))
     num_labels, labels_cc, stats, _ = cv2.connectedComponentsWithStats(fg_closed, connectivity=8)
-    min_obj_area = max(36, int((img_w * img_h) * 0.00018))
-
-    # Sort components largest-area-first so large background/border frames sit underneath seals/crests
-    comp_ids = [cid for cid in range(1, num_labels) if stats[cid, cv2.CC_STAT_AREA] >= min_obj_area]
+    min_art_area = max(32, int((img_w * img_h) * 0.00014))
+    comp_ids = [cid for cid in range(1, num_labels) if stats[cid, cv2.CC_STAT_AREA] >= min_art_area]
     comp_ids.sort(key=lambda c: int(stats[c, cv2.CC_STAT_AREA]), reverse=True)
 
-    # Cap to top 28 distinct graphic components to keep SVG lightweight and crisp
-    for idx, cid in enumerate(comp_ids[:28]):
+    for idx, cid in enumerate(comp_ids[:30]):
         bx = int(stats[cid, cv2.CC_STAT_LEFT])
         by = int(stats[cid, cv2.CC_STAT_TOP])
         bw = int(stats[cid, cv2.CC_STAT_WIDTH])
@@ -594,41 +1160,215 @@ def decompose_raster_to_editable_svg(
         if bw < 6 or bh < 6:
             continue
 
-        # Build tight RGBA cutout for this single graphic component
         comp_alpha = np.where(
-            (labels_cc[by : by + bh, bx : bx + bw] == cid) & (fg_mask[by : by + bh, bx : bx + bw] > 0),
+            (labels_cc[by : by + bh, bx : bx + bw] == cid) & (fg_art_mask[by : by + bh, bx : bx + bw] > 0),
             255,
             0,
         ).astype(np.uint8)
-        # Soften jagged cutout boundary slightly
-        comp_alpha = cv2.GaussianBlur(comp_alpha, (3, 3), 0)
-        if not np.any(comp_alpha > 20):
+        # Skip faint sparse scatter (likely faint watermark stroke remnants that belong in Layer 1)
+        sub_dists = bg_dist[by : by + bh, bx : bx + bw][comp_alpha > 0]
+        if len(sub_dists) == 0 or float(np.median(sub_dists)) < 42.0:
             continue
 
-        crop_rgb = clean_rgb[by : by + bh, bx : bx + bw]
+        # Record dilated mask for cleanly removing artwork from Layer 1 background texture
+        comp_mask_full = np.zeros((img_h, img_w), dtype=np.uint8)
+        comp_mask_full[by : by + bh, bx : bx + bw] = comp_alpha
+        artwork_erase_mask = np.maximum(artwork_erase_mask, cv2.dilate(comp_mask_full, np.ones((3, 3), np.uint8), iterations=1))
+
+        # Keep crisp interior core pixels at 255 alpha while only feathering 1px outer border
+        soft_alpha = cv2.GaussianBlur(comp_alpha, (3, 3), 0)
+        eroded_art = cv2.erode(comp_alpha, np.ones((3, 3), np.uint8), iterations=1)
+        comp_alpha = np.where(eroded_art > 0, 255, soft_alpha).astype(np.uint8)
+        crop_rgb = work_rgb[by : by + bh, bx : bx + bw]
         crop_rgba = np.dstack([crop_rgb, comp_alpha])
 
-        ox_pt = bx * sx
-        oy_pt = by * sy
-        ow_pt = bw * sx
-        oh_pt = bh * sy
-
+        ox_pt, oy_pt, ow_pt, oh_pt = bx * sx, by * sy, bw * sx, bh * sy
         if mode == "ocr":
-            # Pure vector trace per individual graphic object (still ungrouped!)
             for p_el in _trace_crop_to_paths(crop_rgba, ox_pt, oy_pt, ow_pt, oh_pt):
-                svg_parts.append(f"  {p_el}")
+                layer2_artwork.append(f"    {p_el}")
         else:
             uri = _rgba_crop_to_data_uri(crop_rgba)
-            svg_parts.append(
-                f'  <image id="Graphic_Object_{idx + 1}" x="{ox_pt:.2f}" y="{oy_pt:.2f}" '
+            layer2_artwork.append(
+                f'    <image id="Artwork_Object_{idx + 1}" x="{ox_pt:.2f}" y="{oy_pt:.2f}" '
                 f'width="{ow_pt:.2f}" height="{oh_pt:.2f}" xlink:href="{uri}"/>'
             )
 
-    # 4. Append standalone vector boxes/lines and editable text directly (no <g> wrappers!)
-    for ve in vector_elements:
-        svg_parts.append(ve)
-    for te in text_elements:
-        svg_parts.append(te)
+    # -------------------------------------------------------------------------
+    # Layer 1: Background Fills, Guilloche Security Patterns & Watermarks
+    # -------------------------------------------------------------------------
+    layer1_bg: List[str] = []
+    if options.preserve_background:
+        layer1_bg.append(
+            f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg}"/>'
+        )
+        # Inpaint ONLY extracted text strokes, vector shapes, and Layer 2 foreground artwork -> preserves 100% of
+        # subtle guilloche paper security pattern + unclipped diagonal 'SAMPLE ONLY' watermarks!
+        remove_mask = np.maximum(text_ink_mask, np.maximum(geom_erase_mask, artwork_erase_mask))
+        bg_only_bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
+        if np.any(remove_mask > 0):
+            bg_only_bgr = cv2.inpaint(bg_only_bgr, remove_mask, 3, cv2.INPAINT_TELEA)
+        bg_only_rgb = cv2.cvtColor(bg_only_bgr, cv2.COLOR_BGR2RGB)
+        # Only embed raster watermark/pattern image if there is genuine subtle pattern/watermark detail beyond flat edge_bg
+        bg_delta = np.linalg.norm(bg_only_rgb.astype(np.int16) - bg_rgb, axis=2)
+        if float(np.percentile(bg_delta, 95)) > 3.5:
+            pil_bg = Image.fromarray(bg_only_rgb, mode="RGB")
+            buf_bg = io.BytesIO()
+            pil_bg.save(buf_bg, format="PNG")
+            b64_bg = base64.b64encode(buf_bg.getvalue()).decode("ascii")
+            layer1_bg.append(
+                f'    <image id="Security_Pattern_And_Watermarks" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" '
+                f'xlink:href="data:image/png;base64,{b64_bg}"/>'
+            )
+    else:
+        layer1_bg.append(
+            f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="#FFFFFF"/>'
+        )
 
-    svg_parts.append("</svg>")
+    # -------------------------------------------------------------------------
+    # Layer 4: Live Editable Text Objects (Matched Fonts, Sizes, Colors & Effects)
+    # -------------------------------------------------------------------------
+    layer4_text: List[str] = []
+    for tb in text_blocks:
+        tx = tb["tx"]
+        ty = tb["ty"]
+        font_stack = tb["font_stack"]
+        font_size_pt = tb["font_size_pt"]
+        weight_attr = ' font-weight="bold"' if tb["bold"] else ""
+        style_attr = ' font-style="italic"' if tb["italic"] else ""
+        ls_val = float(tb["letter_spacing"])
+        ls_attr = f' letter-spacing="{ls_val:.2f}"' if abs(ls_val) >= 0.12 else ""
+        kx = float(tb.get("kx_stretch", 1.0))
+        tx_shift = tx * (1.0 - kx)
+        tf_attr = f' transform="matrix({kx:.4f} 0 0 1 {tx_shift:.2f} 0)"' if abs(kx - 1.0) > 0.04 else ""
+        esc_txt = html_lib.escape(tb["text"])
+
+        if tb["has_shadow"]:
+            tx_s = tx + 1.1
+            tf_s_attr = f' transform="matrix({kx:.4f} 0 0 1 {tx_s * (1.0 - kx):.2f} 0)"' if abs(kx - 1.0) > 0.04 else ""
+            layer4_text.append(
+                f'    <text x="{tx_s:.2f}" y="{ty + 1.1:.2f}" font-family="{font_stack}"{weight_attr}{style_attr} '
+                f'font-size="{font_size_pt}" fill="#000000" fill-opacity="0.22"{ls_attr}{tf_s_attr}>{esc_txt}</text>'
+            )
+        if tb["rim_hex"]:
+            stroke_w = max(0.7, min(font_size_pt * 0.12, tb["erode_k"] * sx * 1.5))
+            layer4_text.append(
+                f'    <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr}{style_attr} '
+                f'font-size="{font_size_pt}" fill="none" stroke="{tb["rim_hex"]}" '
+                f'stroke-width="{stroke_w:.2f}" stroke-linejoin="round"{ls_attr}{tf_attr}>{esc_txt}</text>'
+            )
+        heavy_stroke_attr = ""
+        if not tb["rim_hex"] and tb.get("heavy_display_fill"):
+            sw = max(0.5, min(0.9, font_size_pt * 0.025))
+            heavy_stroke_attr = f' stroke="{tb["color"]}" stroke-width="{sw:.2f}" stroke-linejoin="round"'
+        layer4_text.append(
+            f'    <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr}{style_attr} '
+            f'font-size="{font_size_pt}" fill="{tb["color"]}"{heavy_stroke_attr}{ls_attr}{tf_attr}>{esc_txt}</text>'
+        )
+
+    svg_parts: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'version="1.1" width="{page_w:.2f}" height="{page_h:.2f}" viewBox="0 0 {page_w:.2f} {page_h:.2f}">',
+        '  <g id="Layer_1_Background_And_Watermarks">',
+        *layer1_bg,
+        '  </g>',
+        '  <g id="Layer_2_Borders_And_Artwork">',
+        *layer2_artwork,
+        '  </g>',
+        '  <g id="Layer_3_Shapes_And_Lines">',
+        *layer3_shapes,
+        '  </g>',
+        '  <g id="Layer_4_Editable_Text">',
+        *layer4_text,
+        '  </g>',
+        '</svg>',
+    ]
     return "\n".join(svg_parts)
+
+
+def normalize_svg_to_coreldraw_layers(svg_text: str) -> str:
+    """
+    Organize any SVG (e.g. from native vector PDF / DOCX / PPTX -> SVG) into the standardized
+    4 CorelDRAW-compatible <g> layers ordered bottom-to-top while preserving <defs> and coordinates.
+    """
+    if 'id="Layer_4_Editable_Text"' in svg_text:
+        return svg_text
+
+    try:
+        SVG_NS = "http://www.w3.org/2000/svg"
+        XLINK_NS = "http://www.w3.org/1999/xlink"
+        ET.register_namespace("", SVG_NS)
+        ET.register_namespace("xlink", XLINK_NS)
+
+        root = ET.fromstring(svg_text)
+        defs_elems: List[ET.Element] = []
+        layer1: List[ET.Element] = []
+        layer2: List[ET.Element] = []
+        layer3: List[ET.Element] = []
+        layer4: List[ET.Element] = []
+
+        def _local_tag(el: ET.Element) -> str:
+            return el.tag.split("}", 1)[-1].lower()
+
+        def _classify(el: ET.Element, parent_tx: str = "") -> None:
+            tag = _local_tag(el)
+            tx_cur = el.get("transform", "")
+            combined_tx = f"{parent_tx} {tx_cur}".strip() if (parent_tx and tx_cur) else (tx_cur or parent_tx)
+
+            if tag in ("defs", "style", "title", "metadata"):
+                defs_elems.append(el)
+                return
+            if tag == "g":
+                for child in list(el):
+                    _classify(child, combined_tx)
+                return
+
+            if combined_tx and not el.get("transform"):
+                el.set("transform", combined_tx)
+
+            if tag in ("text", "tspan"):
+                layer4.append(el)
+            elif tag == "image":
+                # Full-page background images -> Layer 1, artwork objects -> Layer 2
+                w_attr = el.get("width", "")
+                if "%" in w_attr or el.get("id", "").startswith(("Page_", "Security_", "Watermark_")):
+                    layer1.append(el)
+                else:
+                    layer2.append(el)
+            elif tag in ("rect", "circle", "ellipse", "line", "polyline", "polygon"):
+                eid = el.get("id", "")
+                if eid.startswith("Page_Background"):
+                    layer1.append(el)
+                else:
+                    layer3.append(el)
+            elif tag == "path":
+                d_str = el.get("d", "")
+                fill_val = (el.get("fill") or "").lower()
+                # Heuristic: very short rect-like or thin stroked paths -> shapes (Layer 3), rich fills/artwork -> Layer 2
+                if len(d_str) > 220 and fill_val not in ("none", ""):
+                    layer2.append(el)
+                else:
+                    layer3.append(el)
+            else:
+                layer3.append(el)
+
+        for child in list(root):
+            _classify(child)
+            root.remove(child)
+
+        for d in defs_elems:
+            root.append(d)
+
+        for lid, items in (
+            ("Layer_1_Background_And_Watermarks", layer1),
+            ("Layer_2_Borders_And_Artwork", layer2),
+            ("Layer_3_Shapes_And_Lines", layer3),
+            ("Layer_4_Editable_Text", layer4),
+        ):
+            g = ET.SubElement(root, f"{{{SVG_NS}}}g", {"id": lid})
+            for item in items:
+                g.append(item)
+
+        return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+    except Exception:
+        return svg_text

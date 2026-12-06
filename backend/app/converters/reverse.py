@@ -1359,11 +1359,10 @@ def _sample_ocr_box_colors(img_arr: np.ndarray, box: List[List[float]]) -> Tuple
 
 
 def _extract_ocr_structured_pages(pdf_path: Path, options: ConversionOptions) -> List[Dict[str, Any]]:
-    from app.converters.inspector import _sample_edge_background_color
+    from PIL import Image
+    from app.converters.vector_tracer import analyze_raster_typography
 
-    engine = _get_ocr_engine()
-    dpi = max(250, int(options.dpi or 250))
-    scale = 72.0 / dpi
+    dpi = max(200, int(options.dpi or 200))
     doc = fitz.open(str(pdf_path))
     pages_data: List[Dict[str, Any]] = []
 
@@ -1371,42 +1370,32 @@ def _extract_ocr_structured_pages(pdf_path: Path, options: ConversionOptions) ->
         indices = parse_page_range(options.page_range, len(doc))
         for p_idx in indices:
             page = doc[p_idx]
+            pw, ph = float(page.rect.width), float(page.rect.height)
             pix = page.get_pixmap(dpi=dpi, alpha=False)
-            img_arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-            page_bg = _sample_edge_background_color(pix) if options.preserve_background else None
+            pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
 
-            result, _ = engine(img_arr)
-            items: List[Dict[str, Any]] = []
-            sizes: List[float] = []
-            default_font = resolve_font_name("Calibri", options.font_overrides)
+            info = analyze_raster_typography(pil_img, pw, ph, options=options, run_ocr=True)
+            page_bg = info["edge_bg"] if (options.preserve_background and info["edge_bg"] != "#FFFFFF") else None
+            text_blocks = info["text_blocks"]
+            sizes: List[float] = [float(tb["font_size_pt"]) for tb in text_blocks]
 
-            if result:
-                for entry in result:
-                    box, text, conf = entry[0], str(entry[1]), float(entry[2])
-                    if not text.strip():
-                        continue
-                    ys = [pt[1] for pt in box]
-                    xs = [pt[0] for pt in box]
-                    h_px = max(8.0, max(ys) - min(ys))
-                    est_pt = round(max(7.0, min(60.0, h_px * scale * 0.78)), 1)
-                    sizes.append(est_pt)
-                    fg_hex, box_bg = _sample_ocr_box_colors(img_arr, box)
-                    if box_bg and page_bg and box_bg == page_bg:
-                        box_bg = None
+            # Group analyzed text blocks into lines by vertical center proximity
+            items = []
+            for tb in text_blocks:
+                items.append({
+                    "x0": tb["x0_pt"],
+                    "y0": tb["y0_pt"],
+                    "x1": tb["x1_pt"],
+                    "y1": tb["y1_pt"],
+                    "text": tb["text"],
+                    "size": round(tb["font_size_pt"], 1),
+                    "color": tb["color"],
+                    "bg": tb["local_bg_hex"] if (tb["local_bg_hex"] and tb["local_bg_hex"] != "#FFFFFF" and tb["local_bg_hex"] != page_bg) else None,
+                    "font": tb["font_family"],
+                    "bold": bool(tb["bold"]),
+                    "italic": bool(tb["italic"]),
+                })
 
-                    items.append({
-                        "x0": min(xs) * scale,
-                        "y0": min(ys) * scale,
-                        "x1": max(xs) * scale,
-                        "y1": max(ys) * scale,
-                        "text": text.strip(),
-                        "size": est_pt,
-                        "color": fg_hex,
-                        "bg": box_bg,
-                        "font": default_font,
-                    })
-
-            # Group OCR items into lines by vertical center proximity
             items.sort(key=lambda it: (it["y0"], it["x0"]))
             lines_grouped: List[List[Dict[str, Any]]] = []
             for it in items:
@@ -1415,7 +1404,7 @@ def _extract_ocr_structured_pages(pdf_path: Path, options: ConversionOptions) ->
                 for grp in lines_grouped:
                     gcy = statistics.mean((g["y0"] + g["y1"]) / 2.0 for g in grp)
                     gh = max(8.0, statistics.mean(g["y1"] - g["y0"] for g in grp))
-                    if abs(cy - gcy) <= gh * 0.6:
+                    if abs(cy - gcy) <= gh * 0.55:
                         grp.append(it)
                         placed = True
                         break
@@ -1433,8 +1422,8 @@ def _extract_ocr_structured_pages(pdf_path: Path, options: ConversionOptions) ->
                         "font": g["font"],
                         "size": g["size"],
                         "color": g["color"],
-                        "bold": g["size"] >= 15.0,
-                        "italic": False,
+                        "bold": g["bold"],
+                        "italic": g["italic"],
                         "underline": False,
                         "strike": False,
                         "super": False,
@@ -1456,8 +1445,8 @@ def _extract_ocr_structured_pages(pdf_path: Path, options: ConversionOptions) ->
 
             pages_data.append({
                 "page_num": p_idx + 1,
-                "width": float(page.rect.width),
-                "height": float(page.rect.height),
+                "width": pw,
+                "height": ph,
                 "page_bg": page_bg,
                 "body_size": statistics.median(sizes) if sizes else 11.0,
                 "filled_rects": [],

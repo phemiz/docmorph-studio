@@ -251,6 +251,24 @@ def inspect_pdf_fingerprint(pdf_path: Path, file_id: str, generate_previews: boo
             has_images=total_images > 0,
             has_tables=has_tables,
         )
+        if is_scanned and (not fonts_list or len(fp.text_colors) == 0) and len(doc) > 0:
+            try:
+                from app.converters.vector_tracer import analyze_raster_typography
+                p0 = doc[0]
+                pix0 = p0.get_pixmap(dpi=150, alpha=False)
+                pil0 = Image.frombytes("RGB", (pix0.width, pix0.height), pix0.samples)
+                info0 = analyze_raster_typography(pil0, float(p0.rect.width), float(p0.rect.height), run_ocr=True)
+                fp0: DocumentFingerprint = info0["fingerprint"]
+                if not fonts_list:
+                    fp.fonts = fp0.fonts
+                if len(fp.text_colors) == 0:
+                    fp.text_colors = fp0.text_colors
+                if not fp.has_page_background and fp0.has_page_background:
+                    fp.has_page_background = True
+                    fp.page_background_color = fp0.page_background_color
+                    fp.background_colors = fp0.background_colors
+            except Exception:
+                pass
         return page_count, is_scanned, fp, preview_urls
     finally:
         doc.close()

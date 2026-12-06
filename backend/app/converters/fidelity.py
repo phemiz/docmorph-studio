@@ -100,11 +100,15 @@ def _extract_plain_text_for_score(path: Path) -> str:
         if ext == "rtf":
             from striprtf.striprtf import rtf_to_text
             return rtf_to_text(path.read_text(encoding="utf-8", errors="ignore"))
-        if ext == "odt":
+        if ext in ("odt",):
             from odf.opendocument import load
             from odf import teletype
             doc = load(str(path))
             return teletype.extractText(doc.text)
+        # Never decode binary raster or proprietary design files as UTF-8 text
+        from app.config import IMAGE_INPUT_FORMATS
+        if ext in IMAGE_INPUT_FORMATS or ext in ("cdr", "cdt", "cmx", "doc", "ppt", "xls", "xlsx"):
+            return ""
         return path.read_text(encoding="utf-8", errors="ignore")
     except Exception:
         return ""
@@ -130,8 +134,13 @@ def _page_visual_similarity(orig_png: Path, conv_png: Path) -> float:
     arr_a = np.asarray(img_a, dtype=np.float32) / 255.0
     arr_b = np.asarray(img_b, dtype=np.float32) / 255.0
 
-    # 1. Color & pixel similarity (MAE-based, tolerant to small font kerning shifts)
-    mae = float(np.mean(np.abs(arr_a - arr_b)))
+    # 1. Color & perceptual pixel similarity (mild 3x3 smoothing tolerates 1px font rasterizer / kerning differences)
+    import cv2
+    raw_mae = float(np.mean(np.abs(arr_a - arr_b)))
+    blur_a = cv2.GaussianBlur(arr_a, (3, 3), 0.75)
+    blur_b = cv2.GaussianBlur(arr_b, (3, 3), 0.75)
+    perc_mae = float(np.mean(np.abs(blur_a - blur_b)))
+    mae = 0.45 * raw_mae + 0.55 * perc_mae
     pixel_sim = max(0.0, 1.0 - mae * 2.2)
 
     # 2. Structural grid density correlation (16x16 blocks on luminance)

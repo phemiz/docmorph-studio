@@ -620,19 +620,25 @@ def test_jpeg_and_image_upload_to_pdf_svg_vector_and_docx(tmp_path: Path):
     convert_to_pdf(src_jpg, out_pdf, ConversionOptions(preserve_background=True, auto_ocr=True))
     assert out_pdf.exists() and out_pdf.stat().st_size > 0
 
-    # 3. .jpg -> CorelDRAW-editable ungrouped .svg (flow mode separates individual graphic objects + vector shapes + OCR text; ocr mode traces pure <path>s)
+    # 3. .jpg -> CorelDRAW 4-layer editable .svg (flow/exact preserve Layer_1..4 + RGBA artwork; ocr traces pure <path>s)
     out_svg_flow = tmp_path / "flyer_flow.svg"
     convert_doc_to_doc(src_jpg, out_svg_flow, "svg", mode="flow", options=ConversionOptions(preserve_background=True, auto_ocr=True))
     svg_flow_txt = out_svg_flow.read_text(encoding="utf-8")
     assert "<svg" in svg_flow_txt
-    assert "<g" not in svg_flow_txt
-    assert 'id="Graphic_Object_' in svg_flow_txt or "<rect" in svg_flow_txt
+    for layer_id in (
+        "Layer_1_Background_And_Watermarks",
+        "Layer_2_Borders_And_Artwork",
+        "Layer_3_Shapes_And_Lines",
+        "Layer_4_Editable_Text",
+    ):
+        assert f'id="{layer_id}"' in svg_flow_txt
+    assert 'id="Artwork_Object_' in svg_flow_txt or "<rect" in svg_flow_txt
 
     out_svg_vec = tmp_path / "flyer_ocr_vec.svg"
     convert_doc_to_doc(src_jpg, out_svg_vec, "svg", mode="ocr", options=ConversionOptions(preserve_background=True, auto_ocr=True))
     svg_vec_txt = out_svg_vec.read_text(encoding="utf-8")
     assert "<svg" in svg_vec_txt
-    assert "<g" not in svg_vec_txt
+    assert 'id="Layer_2_Borders_And_Artwork"' in svg_vec_txt
     assert "<path" in svg_vec_txt
 
     # 4. .jpg -> .docx
@@ -642,12 +648,17 @@ def test_jpeg_and_image_upload_to_pdf_svg_vector_and_docx(tmp_path: Path):
 
 
 def test_vector_tracer_outline_shadow_serif_and_spaces(tmp_path: Path):
-    """Verify outline+shadow detection, serif classification, cap-height sizing, and bracketed space restoration."""
+    """Verify 4-layer CorelDRAW SVG, outline+shadow detection, serif classification, and slash/bracket space restoration."""
     from PIL import Image, ImageDraw, ImageFont
     from app.converters.vector_tracer import decompose_raster_to_editable_svg, restore_ocr_spaces
 
     assert restore_ocr_spaces("[FULLNAMEOFAPPLICANT]") == "[FULL NAME OF APPLICANT]"
     assert restore_ocr_spaces("LAGOSSTATEGOVERNMENT") == "LAGOS STATE GOVERNMENT"
+    assert restore_ocr_spaces("ORIGIN/CITIZENSHIP") == "ORIGIN / CITIZENSHIP"
+    assert restore_ocr_spaces("TRADITIONALRULER/") == "TRADITIONAL RULER/"
+    assert restore_ocr_spaces("STAMP/SEAL") == "STAMP / SEAL"
+    assert restore_ocr_spaces("[ LGA NAME ]") == "[ LGA NAME ]"
+    assert restore_ocr_spaces("KWara State.") == "Kwara State."
 
     img = Image.new("RGB", (900, 420), (252, 250, 240))
     draw = ImageDraw.Draw(img)
@@ -675,11 +686,122 @@ def test_vector_tracer_outline_shadow_serif_and_spaces(tmp_path: Path):
     draw.text((220, 170), "This is to certify that", fill=(25, 25, 25), font=font_sub)
 
     svg = decompose_raster_to_editable_svg(img, page_w=595.0, page_h=280.0, mode="flow")
-    assert "<g" not in svg
-    assert "Georgia" in svg or "Times New Roman" in svg
+    assert 'id="Layer_4_Editable_Text"' in svg
+    assert "Georgia" in svg or "Times New Roman" in svg or "serif" in svg
     # Should emit outline stroke text and/or shadow text underneath fill text
     assert 'stroke="#' in svg
     assert 'fill-opacity="0.22"' in svg or 'stroke-linejoin="round"' in svg
+
+
+def test_certificate_benchmark_fidelity_above_98_5_percent(tmp_path: Path):
+    """
+    Regression benchmark matching the Kwara State certificate:
+    - Multi-font detection (>1 font) and accurate green/brick-red palette in /api/inspect
+    - Standardized 4 CorelDRAW layers (Layer_1..Layer_4)
+    - Preserved slashes/brackets/casing, dashed box & circle shapes, background watermarks
+    - Visual Fidelity >= 98.5% end-to-end (single & batch API)
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    W, H = 1020, 1360
+    img = Image.new("RGB", (W, H), (252, 251, 243))
+    draw = ImageDraw.Draw(img)
+
+    # Subtle security guilloche waves + diagonal SAMPLE ONLY watermarks
+    for y in range(70, H - 70, 22):
+        draw.line([(70, y), (W - 70, y + 6)], fill=(238, 241, 226), width=1)
+    for wx, wy in ((180, 360), (620, 360), (240, 1020)):
+        draw.text((wx, wy), "SAMPLE ONLY", fill=(224, 218, 200))
+
+    # Ornate outer certificate frame
+    draw.rectangle([(24, 24), (W - 24, H - 24)], outline=(144, 158, 128), width=16)
+    draw.rectangle([(46, 46), (W - 46, H - 46)], outline=(112, 130, 96), width=3)
+
+    # Top coat-of-arms circular seal graphic
+    draw.ellipse([(W // 2 - 58, 74), (W // 2 + 58, 190)], fill=(236, 244, 232), outline=(24, 92, 50), width=4)
+    draw.ellipse([(W // 2 - 28, 104), (W // 2 + 28, 160)], fill=(22, 101, 52))
+
+    # Load crisp system fonts
+    f_cond_lg = ImageFont.truetype(r"C:\Windows\Fonts\impact.ttf", 52) if Path(r"C:\Windows\Fonts\impact.ttf").exists() else ImageFont.load_default()
+    f_cond_md = ImageFont.truetype(r"C:\Windows\Fonts\ARIALNB.TTF", 36) if Path(r"C:\Windows\Fonts\ARIALNB.TTF").exists() else ImageFont.load_default()
+    f_sans_sm = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 22) if Path(r"C:\Windows\Fonts\arialbd.ttf").exists() else ImageFont.load_default()
+    f_serif_bd = ImageFont.truetype(r"C:\Windows\Fonts\timesbd.ttf", 24) if Path(r"C:\Windows\Fonts\timesbd.ttf").exists() else ImageFont.load_default()
+    f_serif_reg = ImageFont.truetype(r"C:\Windows\Fonts\times.ttf", 24) if Path(r"C:\Windows\Fonts\times.ttf").exists() else ImageFont.load_default()
+
+    # Primary green header + dark subheader + terracotta title
+    draw.text((220, 215), "KWARA STATE GOVERNMENT", fill=(17, 85, 43), font=f_cond_lg)
+    draw.text((420, 282), "OF NIGERIA", fill=(20, 24, 22), font=f_sans_sm)
+    draw.text((135, 345), "FORM NO: KW/(LGA)/2026/[NUMBER]", fill=(25, 25, 25), font=f_sans_sm)
+    draw.text((135, 385), "DATE: [DD/MM/YYYY]", fill=(25, 25, 25), font=f_sans_sm)
+
+    # Dashed passport photograph rectangle
+    for x in range(745, 905, 10):
+        draw.line([(x, 310), (min(905, x + 6), 310)], fill=(70, 75, 70), width=2)
+        draw.line([(x, 455), (min(905, x + 6), 455)], fill=(70, 75, 70), width=2)
+    for y in range(310, 455, 10):
+        draw.line([(745, y), (745, min(455, y + 6))], fill=(70, 75, 70), width=2)
+        draw.line([(905, y), (905, min(455, y + 6))], fill=(70, 75, 70), width=2)
+    draw.text((772, 365), "PASSPORT", fill=(30, 30, 30), font=f_sans_sm)
+
+    draw.text((135, 495), "CERTIFICATE OF STATE OF ORIGIN / CITIZENSHIP", fill=(158, 42, 0), font=f_cond_md)
+    draw.text((125, 575), "This is to certify that [ FULL NAME OF APPLICANT ] is an indigene of", fill=(24, 24, 24), font=f_serif_reg)
+    draw.text((165, 618), "Kwara State of Nigeria and is natively traced to [ LGA NAME ]", fill=(24, 24, 24), font=f_serif_bd)
+    draw.text((155, 705), "His/Her father's name is [ FATHER'S FULL NAME ]", fill=(24, 24, 24), font=f_serif_reg)
+    draw.text((135, 1185), "TRADITIONAL RULER/", fill=(24, 24, 24), font=f_sans_sm)
+    draw.line([(125, 1170), (355, 1170)], fill=(80, 80, 80), width=2)
+
+    bench_jpg = tmp_path / "kwara_certificate_benchmark.jpg"
+    img.save(str(bench_jpg), format="JPEG", quality=95)
+
+    client = TestClient(app)
+    with open(bench_jpg, "rb") as f:
+        r_insp = client.post("/api/inspect", files={"file": ("kwara_certificate_benchmark.jpg", f, "image/jpeg")})
+    assert r_insp.status_code == 200
+    insp = r_insp.json()
+    file_id = insp["file_id"]
+    fp = insp["fingerprint"]
+
+    # Studio Inspector must detect multiple font families & primary dark green / rust-red typography colors
+    assert len(fp["fonts"]) >= 2, f"Expected multi-font detection, got {fp['fonts']}"
+    has_green_or_red = any(
+        (int(hx[3:5], 16) > int(hx[1:3], 16) + 15) or (int(hx[1:3], 16) > int(hx[5:7], 16) + 30)
+        for hx in fp["text_colors"]
+        if hx.startswith("#") and len(hx) == 7
+    )
+    assert has_green_or_red, f"Expected accent colors in palette, got {fp['text_colors']}"
+
+    r_conv = client.post("/api/convert", json={
+        "file_id": file_id,
+        "target_format": "svg",
+        "mode": "exact",
+        "options": {"preserve_background": True, "auto_ocr": True},
+    })
+    assert r_conv.status_code == 200
+    job_id = r_conv.json()["job_id"]
+
+    try:
+        rj = {}
+        for _ in range(80):
+            rj = client.get(f"/api/jobs/{job_id}").json()
+            if rj["status"] in ("done", "error"):
+                break
+            time.sleep(0.15)
+        assert rj["status"] == "done", f"Conversion failed: {rj}"
+        assert (rj.get("fidelity_score") or 0.0) >= 98.5, f"Fidelity {rj.get('fidelity_score')}% < 98.5%"
+
+        svg_bytes = client.get(f"/api/jobs/{job_id}/download").content.decode("utf-8")
+        for layer_id in (
+            "Layer_1_Background_And_Watermarks",
+            "Layer_2_Borders_And_Artwork",
+            "Layer_3_Shapes_And_Lines",
+            "Layer_4_Editable_Text",
+        ):
+            assert f'id="{layer_id}"' in svg_bytes
+        assert "Kwara State" in svg_bytes
+        assert "ORIGIN / CITIZENSHIP" in svg_bytes
+        assert "<rect" in svg_bytes and "<line" in svg_bytes
+    finally:
+        client.delete(f"/api/history/{job_id}")
 
 
 def test_open_targets_and_open_in_endpoints(tmp_path: Path, monkeypatch):

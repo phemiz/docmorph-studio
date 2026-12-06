@@ -218,15 +218,15 @@ def inspect_psd(psd_path: Path, file_id: str) -> Tuple[int, bool, DocumentFinger
         bg_colors[edge_bg] += 1
 
     if not font_map:
-        installed, _ = is_font_installed("Arial")
-        font_map["Arial"] = {
-            "name": "Arial",
-            "raw_names": {"Photoshop Composite"},
-            "installed": installed,
-            "suggested_fallback": "Arial",
-            "styles": set(),
-            "sizes_pt": {12.0},
-        }
+        from app.converters.vector_tracer import analyze_raster_typography
+        px_w, px_h = max(1, rgb_img.width), max(1, rgb_img.height)
+        sc = min(1.0, 842.0 / max(px_w, px_h))
+        if max(px_w, px_h) < 400:
+            sc = 595.0 / max(px_w, px_h)
+        info = analyze_raster_typography(rgb_img, px_w * sc, px_h * sc, run_ocr=True)
+        fp_img: DocumentFingerprint = info["fingerprint"]
+        is_scanned = len(text_items) == 0
+        return 1, is_scanned, fp_img, previews
 
     fonts_list = [
         FontFingerprint(
@@ -513,7 +513,9 @@ def _load_image_frames(img_path: Path) -> List[Image.Image]:
 
 
 def inspect_image(img_path: Path, file_id: str) -> Tuple[int, bool, DocumentFingerprint, List[str]]:
-    """Inspect JPEG/PNG/WEBP/BMP/TIFF/GIF image, sample palette & background, and render previews."""
+    """Inspect JPEG/PNG/WEBP/BMP/TIFF/GIF image, run multi-font & eroded core palette analysis, and render previews."""
+    from app.converters.vector_tracer import analyze_raster_typography
+
     frames = _load_image_frames(img_path)
     out_dir = PREVIEWS_DIR / file_id / "original"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -521,9 +523,6 @@ def inspect_image(img_path: Path, file_id: str) -> Tuple[int, bool, DocumentFing
         old.unlink()
 
     previews: List[str] = []
-    bg_colors: Counter = Counter()
-    text_colors: Counter = Counter()
-
     for idx, frame in enumerate(frames):
         prev = frame.copy()
         if max(prev.size) > 1800:
@@ -531,42 +530,13 @@ def inspect_image(img_path: Path, file_id: str) -> Tuple[int, bool, DocumentFing
         prev.save(str(out_dir / f"page_{idx + 1}.png"))
         previews.append(f"/api/files/{file_id}/preview/original/{idx + 1}")
 
-        edge_bg = _sample_image_edge_bg(frame)
-        if edge_bg:
-            bg_colors[edge_bg] += 1
-
-        # Sample dominant foreground colors from quantized thumbnail
-        thumb = frame.copy()
-        thumb.thumbnail((120, 120), Image.Resampling.BILINEAR)
-        arr = np.asarray(thumb, dtype=np.uint8).reshape(-1, 3)
-        quant = (arr // 24) * 24 + 12
-        vals, counts = np.unique(quant, axis=0, return_counts=True)
-        order = np.argsort(-counts)
-        for q_idx in order[:8]:
-            hx = rgb_tuple_to_hex((int(vals[q_idx][0]), int(vals[q_idx][1]), int(vals[q_idx][2])))
-            if hx != edge_bg and not is_near_white(hx, threshold=245):
-                text_colors[hx] += int(counts[q_idx])
-
-    installed, _ = is_font_installed("Arial")
-    page_bg = bg_colors.most_common(1)[0][0] if bg_colors else None
-    fp = DocumentFingerprint(
-        fonts=[
-            FontFingerprint(
-                name="Arial",
-                raw_names=["Raster Image (OCR / Vector Trace)"],
-                installed=installed,
-                suggested_fallback="Arial",
-                styles=[],
-                sizes_pt=[12.0],
-            )
-        ],
-        text_colors=[c for c, _ in text_colors.most_common(8)] or ["#0F172A"],
-        background_colors=[c for c, _ in bg_colors.most_common(8)],
-        has_page_background=page_bg is not None,
-        page_background_color=page_bg,
-        has_images=True,
-        has_tables=False,
-    )
+    first = frames[0]
+    px_w, px_h = max(1, first.width), max(1, first.height)
+    scale = min(1.0, 842.0 / max(px_w, px_h))
+    if max(px_w, px_h) < 400:
+        scale = 595.0 / max(px_w, px_h)
+    analysis = analyze_raster_typography(first, px_w * scale, px_h * scale, run_ocr=True)
+    fp: DocumentFingerprint = analysis["fingerprint"]
     return len(frames), True, fp, previews
 
 
@@ -584,8 +554,8 @@ def image_to_pdf(
     ocr_engine = None
     if options.auto_ocr:
         try:
-            from rapidocr_onnxruntime import RapidOCR
-            ocr_engine = RapidOCR()
+            from app.converters.vector_tracer import get_rapidocr_engine
+            ocr_engine = get_rapidocr_engine()
         except Exception as exc:
             warnings.append(f"Auto-OCR text layer skipped: {exc}")
 
@@ -612,12 +582,14 @@ def image_to_pdf(
                             box, txt, _ = item
                             if not txt:
                                 continue
+                            from app.converters.vector_tracer import restore_ocr_spaces
+                            txt_clean = restore_ocr_spaces(str(txt))
                             xs = [float(pt[0]) * scale for pt in box]
                             ys = [float(pt[1]) * scale for pt in box]
                             bh = max(6.0, max(ys) - min(ys))
                             page.insert_text(
                                 fitz.Point(min(xs), max(ys) - bh * 0.15),
-                                str(txt),
+                                txt_clean,
                                 fontname="helv",
                                 fontsize=max(5.0, bh * 0.85),
                                 render_mode=3,
@@ -725,7 +697,7 @@ def pdf_to_cdr(
             finally:
                 doc.close()
 
-            if is_scan_like and mode in ("flow", "ocr"):
+            if is_scan_like:
                 svg_tmp = Path(tmpdir) / f"{pdf_path.stem}.svg"
                 pdf_to_svg(pdf_path, svg_tmp, mode=mode, options=options, warnings=warnings)
                 src_for_corel = svg_tmp
@@ -761,15 +733,16 @@ def pdf_to_svg(
         for idx in indices:
             page = doc[idx]
             pw, ph = float(page.rect.width), float(page.rect.height)
-            # If page is a raster scan / JPEG image PDF, trace into editable SVG shapes + OCR text
-            if _is_image_dominated_page(page) and (mode in ("flow", "ocr") or options.auto_ocr):
-                pix = page.get_pixmap(dpi=150, alpha=False)
+            # If page is a raster scan / JPEG image PDF, trace into 4-layer editable SVG shapes + OCR text
+            if _is_image_dominated_page(page) and (mode in ("flow", "ocr", "exact") or options.auto_ocr):
+                pix = page.get_pixmap(dpi=200, alpha=False)
                 pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 svg_text = _raster_page_to_editable_svg(
                     pil_img, pw, ph, mode=mode, options=options
                 )
             else:
-                svg_text = page.get_svg_image(text_as_path=False)
+                from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
+                svg_text = normalize_svg_to_coreldraw_layers(page.get_svg_image(text_as_path=False))
             page_svgs.append((pw, ph, svg_text))
     finally:
         doc.close()
