@@ -78,6 +78,14 @@ function getFormatIcon(ext: string) {
     case 'svg':
     case 'psd':
     case 'psb':
+    case 'jpg':
+    case 'jpeg':
+    case 'png':
+    case 'webp':
+    case 'bmp':
+    case 'tif':
+    case 'tiff':
+    case 'gif':
       return ImageIcon
     case 'xlsx':
     case 'csv':
@@ -473,9 +481,20 @@ export function SingleDocumentWorkspace({
                 )}
 
                 {convertError && (
-                  <div className="rounded-lg border border-dm-error/40 bg-dm-error/10 p-3 flex items-start gap-2.5 text-xs text-dm-error">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <div>{convertError}</div>
+                  <div className="rounded-lg border border-dm-error/40 bg-dm-error/10 p-3 flex items-start justify-between gap-3 text-xs text-dm-error">
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div>{convertError}</div>
+                    </div>
+                    {convertError.includes('CorelDRAW') && allowedTargets.includes('svg') && (
+                      <button
+                        type="button"
+                        onClick={() => onTargetFormatChange('svg')}
+                        className="shrink-0 px-2.5 py-1 rounded-md bg-dm-accent text-white text-[11px] font-medium hover:opacity-90 transition-opacity cursor-pointer"
+                      >
+                        Select SVG Vector
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

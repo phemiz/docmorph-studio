@@ -51,7 +51,7 @@ def gather_bundle_items():
         "numpy",
     ]
 
-    for pkg in ("rapidocr_onnxruntime", "onnxruntime", "pdf2docx", "pymupdf", "psd_tools", "pytoshop", "webview", "pythonnet", "clr_loader"):
+    for pkg in ("rapidocr_onnxruntime", "onnxruntime", "cv2", "pdf2docx", "pymupdf", "psd_tools", "pytoshop", "webview", "pythonnet", "clr_loader"):
         try:
             d, b, h = collect_all(pkg)
             datas.extend(d)

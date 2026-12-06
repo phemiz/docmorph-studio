@@ -627,6 +627,13 @@ def convert_to_pdf(
         _slice_pdf_pages(output_pdf_path, options.page_range)
         return output_pdf_path
 
+    from app.config import IMAGE_INPUT_FORMATS
+    if ext in IMAGE_INPUT_FORMATS:
+        from app.converters.design_formats import image_to_pdf
+        image_to_pdf(input_path, output_pdf_path, options=options, warnings=warnings)
+        _slice_pdf_pages(output_pdf_path, options.page_range)
+        return output_pdf_path
+
     if ext in ("pptx", "ppt", "ppsx", "pps", "potx", "pptm", "odp"):
         try:
             ppt_to_pdf_com(input_path, output_pdf_path)

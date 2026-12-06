@@ -70,6 +70,8 @@ LIBREOFFICE_PATHS = [
 
 WINDOWS_FONTS_DIR = Path(r"C:\Windows\Fonts")
 
+IMAGE_INPUT_FORMATS = ["jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif"]
+
 SUPPORTED_INPUT_FORMATS = [
     "pdf", "docx", "doc", "odt", "rtf",
     "html", "htm", "md", "txt", "csv", "json", "xml", "log",
@@ -77,6 +79,7 @@ SUPPORTED_INPUT_FORMATS = [
     "xlsx", "epub",
     "cdr", "cdt", "cmx", "svg",
     "psd", "psb",
+    *IMAGE_INPUT_FORMATS,
 ]
 
 PDF_OUTPUT_FORMATS = ["pdf"]
@@ -112,4 +115,8 @@ FORMAT_MATRIX = {
     "svg": ["pdf", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "psd", "cdr"],
     "psd": ["pdf", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "svg", "cdr"],
     "psb": ["pdf", "psd", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "svg", "cdr"],
+    **{
+        img_ext: ["pdf", "svg", "docx", "html", "odt", "rtf", "md", "txt", "pptx", "ppt", "psd", "cdr"]
+        for img_ext in IMAGE_INPUT_FORMATS
+    },
 }

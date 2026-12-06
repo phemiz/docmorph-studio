@@ -1491,11 +1491,11 @@ def convert_pdf_to_doc(
 
     if target == "svg":
         from app.converters.design_formats import pdf_to_svg
-        return pdf_to_svg(pdf_path, output_path, options=options, warnings=warnings)
+        return pdf_to_svg(pdf_path, output_path, mode=mode, options=options, warnings=warnings)
 
     if target == "cdr":
         from app.converters.design_formats import pdf_to_cdr
-        return pdf_to_cdr(pdf_path, output_path, warnings=warnings)
+        return pdf_to_cdr(pdf_path, output_path, mode=mode, options=options, warnings=warnings)
 
     # Auto-detect scanned PDF -> trigger OCR if auto_ocr=True
     use_ocr = (mode == "ocr")
@@ -1620,6 +1620,11 @@ def convert_doc_to_doc(
     warnings = warnings if warnings is not None else []
     src_ext = input_path.suffix.lower().lstrip(".")
     tgt_ext = target_format.lower().lstrip(".")
+
+    from app.config import IMAGE_INPUT_FORMATS
+    if src_ext in IMAGE_INPUT_FORMATS and tgt_ext == "svg":
+        from app.converters.design_formats import image_to_svg
+        return image_to_svg(input_path, output_path, mode=mode, options=options, warnings=warnings)
 
     # Fast native PowerPoint / CorelDRAW / Word COM paths
     ppt_src = {"ppt", "pptx", "ppsx", "pps", "potx", "pptm", "odp"}

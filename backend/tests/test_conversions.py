@@ -591,3 +591,44 @@ def test_coreldraw_cdr_fallback_and_powerpoint_formats(tmp_path: Path):
     out_svg_pdf = tmp_path / "from_svg.pdf"
     convert_to_pdf(out_svg, out_svg_pdf, ConversionOptions(preserve_background=True))
     assert out_svg_pdf.exists() and out_svg_pdf.stat().st_size > 0
+
+
+def test_jpeg_and_image_upload_to_pdf_svg_vector_and_docx(tmp_path: Path):
+    """Test .jpg/.png inspection, .jpg -> searchable .pdf, .jpg -> editable vector .svg, and .jpg -> .docx."""
+    from PIL import Image, ImageDraw
+    from app.converters.reverse import convert_doc_to_doc
+
+    # Create a styled JPEG graphic with colored background, geometric shape, and text
+    src_jpg = tmp_path / "flyer.jpg"
+    img = Image.new("RGB", (720, 480), (246, 247, 249))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([(40, 40), (680, 140)], fill=(59, 91, 219))
+    draw.ellipse([(60, 180), (220, 340)], fill=(16, 185, 129))
+    draw.text((70, 75), "DOCMORPH VECTOR", fill=(255, 255, 255))
+    img.save(str(src_jpg), format="JPEG", quality=95)
+
+    # 1. Inspect .jpg
+    insp = inspect_document(src_jpg, "test_jpg_01", "flyer.jpg")
+    assert insp.ext == "jpg"
+    assert insp.page_count == 1
+    assert insp.is_scanned is True
+    assert "pdf" in insp.recommended_targets
+    assert "svg" in insp.recommended_targets
+
+    # 2. .jpg -> .pdf
+    out_pdf = tmp_path / "flyer.pdf"
+    convert_to_pdf(src_jpg, out_pdf, ConversionOptions(preserve_background=True, auto_ocr=True))
+    assert out_pdf.exists() and out_pdf.stat().st_size > 0
+
+    # 3. .jpg -> editable CorelDRAW vector .svg (flow mode traces OpenCV <path> shapes + OCR text)
+    out_svg = tmp_path / "flyer.svg"
+    convert_doc_to_doc(src_jpg, out_svg, "svg", mode="flow", options=ConversionOptions(preserve_background=True, auto_ocr=True))
+    svg_txt = out_svg.read_text(encoding="utf-8")
+    assert "<svg" in svg_txt
+    assert 'id="Vector_Shapes"' in svg_txt
+    assert "<path" in svg_txt
+
+    # 4. .jpg -> .docx
+    out_docx = tmp_path / "flyer.docx"
+    convert_doc_to_doc(src_jpg, out_docx, "docx", mode="ocr", options=ConversionOptions(preserve_background=True, auto_ocr=True))
+    assert out_docx.exists() and out_docx.stat().st_size > 0

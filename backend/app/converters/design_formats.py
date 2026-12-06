@@ -17,6 +17,7 @@ from app.utils.fonts import (
     is_font_installed,
     is_near_white,
     normalize_font_family,
+    resolve_font_name,
     rgb_tuple_to_hex,
     suggest_fallback_font,
 )
@@ -487,16 +488,437 @@ def cdr_to_pdf(
     raise RuntimeError(f"Could not convert .{ext} file to PDF ({detail}).")
 
 
+def _load_image_frames(img_path: Path) -> List[Image.Image]:
+    """Load one or more RGB frames from any Pillow-supported image (JPG, PNG, WEBP, BMP, TIFF, GIF)."""
+    from PIL import ImageOps, ImageSequence
+
+    frames: List[Image.Image] = []
+    with Image.open(str(img_path)) as im:
+        n_frames = getattr(im, "n_frames", 1)
+        limit = min(n_frames, 30)
+        for idx, frame in enumerate(ImageSequence.Iterator(im)):
+            if idx >= limit:
+                break
+            fixed = ImageOps.exif_transpose(frame.copy())
+            if fixed.mode in ("RGBA", "LA") or ("transparency" in fixed.info):
+                rgba = fixed.convert("RGBA")
+                white = Image.new("RGB", rgba.size, (255, 255, 255))
+                white.paste(rgba, mask=rgba.split()[3])
+                frames.append(white)
+            else:
+                frames.append(fixed.convert("RGB"))
+    if not frames:
+        raise RuntimeError(f"Could not decode image frames from {img_path.name}")
+    return frames
+
+
+def inspect_image(img_path: Path, file_id: str) -> Tuple[int, bool, DocumentFingerprint, List[str]]:
+    """Inspect JPEG/PNG/WEBP/BMP/TIFF/GIF image, sample palette & background, and render previews."""
+    frames = _load_image_frames(img_path)
+    out_dir = PREVIEWS_DIR / file_id / "original"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("page_*.png"):
+        old.unlink()
+
+    previews: List[str] = []
+    bg_colors: Counter = Counter()
+    text_colors: Counter = Counter()
+
+    for idx, frame in enumerate(frames):
+        prev = frame.copy()
+        if max(prev.size) > 1800:
+            prev.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
+        prev.save(str(out_dir / f"page_{idx + 1}.png"))
+        previews.append(f"/api/files/{file_id}/preview/original/{idx + 1}")
+
+        edge_bg = _sample_image_edge_bg(frame)
+        if edge_bg:
+            bg_colors[edge_bg] += 1
+
+        # Sample dominant foreground colors from quantized thumbnail
+        thumb = frame.copy()
+        thumb.thumbnail((120, 120), Image.Resampling.BILINEAR)
+        arr = np.asarray(thumb, dtype=np.uint8).reshape(-1, 3)
+        quant = (arr // 24) * 24 + 12
+        vals, counts = np.unique(quant, axis=0, return_counts=True)
+        order = np.argsort(-counts)
+        for q_idx in order[:8]:
+            hx = rgb_tuple_to_hex((int(vals[q_idx][0]), int(vals[q_idx][1]), int(vals[q_idx][2])))
+            if hx != edge_bg and not is_near_white(hx, threshold=245):
+                text_colors[hx] += int(counts[q_idx])
+
+    installed, _ = is_font_installed("Arial")
+    page_bg = bg_colors.most_common(1)[0][0] if bg_colors else None
+    fp = DocumentFingerprint(
+        fonts=[
+            FontFingerprint(
+                name="Arial",
+                raw_names=["Raster Image (OCR / Vector Trace)"],
+                installed=installed,
+                suggested_fallback="Arial",
+                styles=[],
+                sizes_pt=[12.0],
+            )
+        ],
+        text_colors=[c for c, _ in text_colors.most_common(8)] or ["#0F172A"],
+        background_colors=[c for c, _ in bg_colors.most_common(8)],
+        has_page_background=page_bg is not None,
+        page_background_color=page_bg,
+        has_images=True,
+        has_tables=False,
+    )
+    return len(frames), True, fp, previews
+
+
+def image_to_pdf(
+    img_path: Path,
+    pdf_path: Path,
+    options: Optional[ConversionOptions] = None,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    """Convert any image (JPG, JPEG, PNG, WEBP, BMP, TIFF, GIF) to crisp searchable PDF."""
+    options = options or ConversionOptions()
+    warnings = warnings if warnings is not None else []
+    frames = _load_image_frames(img_path)
+
+    ocr_engine = None
+    if options.auto_ocr:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            ocr_engine = RapidOCR()
+        except Exception as exc:
+            warnings.append(f"Auto-OCR text layer skipped: {exc}")
+
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = fitz.open()
+    try:
+        for frame in frames:
+            px_w, px_h = max(1, frame.width), max(1, frame.height)
+            scale = min(1.0, 842.0 / max(px_w, px_h))
+            if max(px_w, px_h) < 400:
+                scale = 595.0 / max(px_w, px_h)
+            page_w, page_h = px_w * scale, px_h * scale
+            page = doc.new_page(width=page_w, height=page_h)
+
+            buf = io.BytesIO()
+            frame.save(buf, format="PNG")
+            page.insert_image(page.rect, stream=buf.getvalue())
+
+            if ocr_engine is not None:
+                try:
+                    res, _ = ocr_engine(np.asarray(frame))
+                    if res:
+                        for item in res:
+                            box, txt, _ = item
+                            if not txt:
+                                continue
+                            xs = [float(pt[0]) * scale for pt in box]
+                            ys = [float(pt[1]) * scale for pt in box]
+                            bh = max(6.0, max(ys) - min(ys))
+                            page.insert_text(
+                                fitz.Point(min(xs), max(ys) - bh * 0.15),
+                                str(txt),
+                                fontname="helv",
+                                fontsize=max(5.0, bh * 0.85),
+                                render_mode=3,
+                            )
+                except Exception:
+                    pass
+        doc.save(str(pdf_path), deflate=True)
+    finally:
+        doc.close()
+    return pdf_path
+
+
+def _raster_page_to_editable_svg(
+    img: Image.Image,
+    page_w: float,
+    page_h: float,
+    mode: str = "flow",
+    options: Optional[ConversionOptions] = None,
+) -> str:
+    """
+    Convert a raster image or scanned PDF page into an editable CorelDRAW-compatible SVG:
+    - <g id="Page_Background">: detected solid page background
+    - <g id="Vector_Shapes">: OpenCV color-quantized smoothed vector <path> shapes (in flow/ocr mode)
+      or <g id="Artwork_Layer">: crisp embedded image (in exact mode)
+    - <g id="Editable_Text">: RapidOCR extracted <text> nodes with estimated font size and ink color
+    """
+    import base64
+    import html as html_lib
+    import cv2
+
+    options = options or ConversionOptions()
+    rgb_img = img.convert("RGB")
+    img_w, img_h = max(1, rgb_img.width), max(1, rgb_img.height)
+    sx = page_w / img_w
+    sy = page_h / img_h
+
+    edge_bg = _sample_image_edge_bg(rgb_img) or "#FFFFFF"
+    bg_rgb = tuple(int(edge_bg[i : i + 2], 16) for i in (1, 3, 5))
+
+    # 1. Extract editable text lines via RapidOCR
+    arr_rgb = np.asarray(rgb_img, dtype=np.uint8)
+    text_elements: List[str] = []
+    text_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+
+    if options.auto_ocr or mode in ("ocr", "flow"):
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            ocr = RapidOCR()
+            res, _ = ocr(arr_rgb)
+            if res:
+                for item in res:
+                    box, txt, conf = item
+                    txt_clean = str(txt or "").strip()
+                    if not txt_clean or float(conf) < 0.35:
+                        continue
+                    xs = [int(round(float(pt[0]))) for pt in box]
+                    ys = [int(round(float(pt[1]))) for pt in box]
+                    x0 = max(0, min(xs))
+                    y0 = max(0, min(ys))
+                    x1 = min(img_w - 1, max(xs))
+                    y1 = min(img_h - 1, max(ys))
+                    if x1 <= x0 or y1 <= y0:
+                        continue
+
+                    # Mark mask to remove rasterized text before vector tracing
+                    pad = 2
+                    cv2.rectangle(
+                        text_mask,
+                        (max(0, x0 - pad), max(0, y0 - pad)),
+                        (min(img_w - 1, x1 + pad), min(img_h - 1, y1 + pad)),
+                        255,
+                        -1,
+                    )
+
+                    # Sample ink color (pixel farthest from local background)
+                    crop = arr_rgb[y0 : y1 + 1, x0 : x1 + 1]
+                    flat = crop.reshape(-1, 3).astype(np.int16)
+                    # Estimate local border color
+                    border = np.vstack([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]]).astype(np.int16)
+                    local_bg = np.median(border, axis=0)
+                    dists = np.linalg.norm(flat - local_bg, axis=1)
+                    ink_pixels = flat[dists > max(28.0, float(np.percentile(dists, 72)))]
+                    if len(ink_pixels) > 0:
+                        ink_med = np.median(ink_pixels, axis=0).astype(int)
+                        ink_hex = rgb_tuple_to_hex((int(ink_med[0]), int(ink_med[1]), int(ink_med[2])))
+                    else:
+                        ink_hex = "#0F172A"
+
+                    box_h_pt = max(6.0, (y1 - y0) * sy)
+                    font_size_pt = round(box_h_pt * 0.82, 2)
+                    font_fam = resolve_font_name("Arial", options.font_overrides)
+                    tx = round(x0 * sx, 2)
+                    ty = round((y1 - (y1 - y0) * 0.14) * sy, 2)
+                    text_elements.append(
+                        f'<text x="{tx}" y="{ty}" font-family="{html_lib.escape(font_fam)}, Arial, sans-serif" '
+                        f'font-size="{font_size_pt}" fill="{ink_hex}">{html_lib.escape(txt_clean)}</text>'
+                    )
+        except Exception:
+            pass
+
+    svg_parts = [
+        f'<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'version="1.1" width="{page_w:.2f}" height="{page_h:.2f}" viewBox="0 0 {page_w:.2f} {page_h:.2f}">',
+    ]
+    if options.preserve_background:
+        svg_parts.append(
+            f'  <g id="Page_Background"><rect x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg}"/></g>'
+        )
+
+    if mode == "exact":
+        # Embed clean raster artwork (inpainted beneath editable OCR text if text extracted)
+        art_img = rgb_img
+        if text_elements and np.any(text_mask):
+            bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
+            cleaned_bgr = cv2.inpaint(bgr, text_mask, 3, cv2.INPAINT_TELEA)
+            art_img = Image.fromarray(cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB))
+        buf = io.BytesIO()
+        art_img.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        svg_parts.append(
+            f'  <g id="Artwork_Layer"><image x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" '
+            f'xlink:href="data:image/png;base64,{b64}"/></g>'
+        )
+    else:
+        # True OpenCV bitmap-to-vector path tracing for CorelDRAW editing
+        bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
+        if np.any(text_mask):
+            bgr = cv2.inpaint(bgr, text_mask, 3, cv2.INPAINT_TELEA)
+
+        # Downscale for crisp fast tracing (max 900px)
+        trace_scale = min(1.0, 900.0 / max(img_w, img_h))
+        tw = max(16, int(round(img_w * trace_scale)))
+        th = max(16, int(round(img_h * trace_scale)))
+        small = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
+        small = cv2.bilateralFilter(small, 5, 45, 45)
+        small_rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+
+        # K-means color quantization (up to 10 distinct colors)
+        Z = small_rgb.reshape((-1, 3)).astype(np.float32)
+        k = min(10, max(2, len(np.unique(Z // 32, axis=0))))
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 1.5)
+        _, labels, centers = cv2.kmeans(Z, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+        labels_2d = labels.reshape((th, tw))
+        centers_u8 = np.clip(centers, 0, 255).astype(np.uint8)
+
+        # Sort clusters from largest area to smallest so large shapes stay behind details
+        counts = np.bincount(labels.flatten(), minlength=k)
+        cluster_order = np.argsort(-counts)
+
+        # Coordinate scale from traced space -> PDF points
+        vx = page_w / tw
+        vy = page_h / th
+        min_area = max(16.0, (tw * th) * 0.00025)
+
+        vector_paths: List[str] = []
+        bg_arr = np.array(bg_rgb, dtype=np.int16)
+
+        for cid in cluster_order:
+            c_rgb = centers_u8[cid]
+            # Skip near-identical background color cluster when preserve_background already drew it
+            if options.preserve_background and np.linalg.norm(c_rgb.astype(np.int16) - bg_arr) < 18.0:
+                continue
+            mask = (labels_2d == cid).astype(np.uint8) * 255
+            # Smooth small speckles
+            kernel = np.ones((3, 3), np.uint8)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+            if not contours or hierarchy is None:
+                continue
+
+            fill_hex = rgb_tuple_to_hex((int(c_rgb[0]), int(c_rgb[1]), int(c_rgb[2])))
+            d_cmds: List[str] = []
+            for cnt in contours:
+                area = abs(cv2.contourArea(cnt))
+                if area < min_area:
+                    continue
+                eps = max(0.8, 0.004 * cv2.arcLength(cnt, True))
+                approx = cv2.approxPolyDP(cnt, eps, True)
+                if len(approx) < 3:
+                    continue
+                pts = approx.reshape(-1, 2)
+                seg = [f"M {pts[0][0] * vx:.2f} {pts[0][1] * vy:.2f}"]
+                for px, py in pts[1:]:
+                    seg.append(f"L {px * vx:.2f} {py * vy:.2f}")
+                seg.append("Z")
+                d_cmds.append(" ".join(seg))
+
+            if d_cmds:
+                vector_paths.append(
+                    f'<path fill="{fill_hex}" fill-rule="evenodd" d="{" ".join(d_cmds)}"/>'
+                )
+
+        if vector_paths:
+            svg_parts.append(f'  <g id="Vector_Shapes">')
+            for vp in vector_paths:
+                svg_parts.append(f"    {vp}")
+            svg_parts.append("  </g>")
+
+    if text_elements:
+        svg_parts.append('  <g id="Editable_Text">')
+        for te in text_elements:
+            svg_parts.append(f"    {te}")
+        svg_parts.append("  </g>")
+
+    svg_parts.append("</svg>")
+    return "\n".join(svg_parts)
+
+
+def _is_image_dominated_page(page: fitz.Page) -> bool:
+    """Return True if page is a scan/raster image page (even if invisible OCR text was embedded)."""
+    imgs = page.get_image_info(xrefs=True)
+    if not imgs:
+        return False
+    page_area = max(1.0, page.rect.width * page.rect.height)
+    max_img_area = max(
+        (fitz.Rect(im["bbox"]).width * fitz.Rect(im["bbox"]).height for im in imgs if im.get("bbox")),
+        default=0.0,
+    )
+    txt_len = len(page.get_text("text").strip())
+    if txt_len < 25:
+        return True
+    try:
+        drawings_count = len(page.get_drawings())
+    except Exception:
+        drawings_count = 0
+    return (max_img_area / page_area) >= 0.70 and drawings_count < 4
+
+
+def image_to_svg(
+    img_path: Path,
+    svg_path: Path,
+    mode: str = "flow",
+    options: Optional[ConversionOptions] = None,
+    warnings: Optional[List[str]] = None,
+) -> Path:
+    """Convert any image directly into CorelDRAW-editable vector SVG (shapes + OCR text)."""
+    import re
+    options = options or ConversionOptions()
+    frames = _load_image_frames(img_path)
+    page_svgs: List[Tuple[float, float, str]] = []
+    for frame in frames:
+        px_w, px_h = max(1, frame.width), max(1, frame.height)
+        scale = min(1.0, 842.0 / max(px_w, px_h))
+        if max(px_w, px_h) < 400:
+            scale = 595.0 / max(px_w, px_h)
+        pw, ph = px_w * scale, px_h * scale
+        svg_text = _raster_page_to_editable_svg(frame, pw, ph, mode=mode, options=options)
+        page_svgs.append((pw, ph, svg_text))
+
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    if len(page_svgs) == 1:
+        svg_path.write_text(page_svgs[0][2], encoding="utf-8")
+        return svg_path
+
+    gap = 24.0
+    max_w = max(w for w, _, _ in page_svgs)
+    total_h = sum(h for _, h, _ in page_svgs) + gap * max(0, len(page_svgs) - 1)
+    chunks = [
+        f'<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
+        f'version="1.1" width="{max_w:.2f}" height="{total_h:.2f}" viewBox="0 0 {max_w:.2f} {total_h:.2f}">'
+    ]
+    y_off = 0.0
+    for w, h, raw_svg in page_svgs:
+        cleaned = re.sub(r"<\?xml[^>]*\?>", "", raw_svg).strip()
+        cleaned = re.sub(r"<svg\b", f'<svg x="0" y="{y_off:.2f}"', cleaned, count=1)
+        chunks.append(cleaned)
+        y_off += h + gap
+    chunks.append("</svg>")
+    svg_path.write_text("\n".join(chunks), encoding="utf-8")
+    return svg_path
+
+
 def pdf_to_cdr(
     pdf_path: Path,
     cdr_path: Path,
+    mode: str = "exact",
+    options: Optional[ConversionOptions] = None,
     warnings: Optional[List[str]] = None,
 ) -> Path:
     warnings = warnings if warnings is not None else []
+    options = options or ConversionOptions()
     if _is_com_progid_installed("CorelDRAW.Application"):
-        coreldraw_convert(pdf_path, cdr_path, "cdr")
-        if cdr_path.exists() and cdr_path.stat().st_size > 0:
-            return cdr_path
+        # If PDF is scanned/image-only and flow/ocr mode, import editable vector SVG into CorelDRAW
+        src_for_corel = pdf_path
+        with tempfile.TemporaryDirectory(prefix="docmorph_cdr_vec_") as tmpdir:
+            doc = fitz.open(str(pdf_path))
+            try:
+                is_scan_like = len(doc) > 0 and all(_is_image_dominated_page(p) for p in doc)
+            finally:
+                doc.close()
+
+            if is_scan_like and mode in ("flow", "ocr"):
+                svg_tmp = Path(tmpdir) / f"{pdf_path.stem}.svg"
+                pdf_to_svg(pdf_path, svg_tmp, mode=mode, options=options, warnings=warnings)
+                src_for_corel = svg_tmp
+
+            coreldraw_convert(src_for_corel, cdr_path, "cdr")
+            if cdr_path.exists() and cdr_path.stat().st_size > 0:
+                return cdr_path
     raise RuntimeError(
         "Exporting native .CDR requires an active CorelDRAW installation on Windows. "
         "Tip: Export to .SVG (Vector) instead—CorelDRAW opens SVG files directly with editable vector paths, fonts, and colors."
@@ -506,6 +928,7 @@ def pdf_to_cdr(
 def pdf_to_svg(
     pdf_path: Path,
     svg_path: Path,
+    mode: str = "exact",
     options: Optional[ConversionOptions] = None,
     warnings: Optional[List[str]] = None,
 ) -> Path:
@@ -515,6 +938,7 @@ def pdf_to_svg(
 
     options = options or ConversionOptions()
     warnings = warnings if warnings is not None else []
+    mode = (mode or "exact").lower()
 
     doc = fitz.open(str(pdf_path))
     try:
@@ -522,8 +946,17 @@ def pdf_to_svg(
         page_svgs: List[Tuple[float, float, str]] = []
         for idx in indices:
             page = doc[idx]
-            svg_text = page.get_svg_image(text_as_path=False)
-            page_svgs.append((float(page.rect.width), float(page.rect.height), svg_text))
+            pw, ph = float(page.rect.width), float(page.rect.height)
+            # If page is a raster scan / JPEG image PDF, trace into editable SVG shapes + OCR text
+            if _is_image_dominated_page(page) and (mode in ("flow", "ocr") or options.auto_ocr):
+                pix = page.get_pixmap(dpi=150, alpha=False)
+                pil_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                svg_text = _raster_page_to_editable_svg(
+                    pil_img, pw, ph, mode=mode, options=options
+                )
+            else:
+                svg_text = page.get_svg_image(text_as_path=False)
+            page_svgs.append((pw, ph, svg_text))
     finally:
         doc.close()
 
@@ -543,7 +976,6 @@ def pdf_to_svg(
     ]
     y_off = 0.0
     for w, h, raw_svg in page_svgs:
-        # Strip XML declaration if present and position nested <svg>
         cleaned = re.sub(r"<\?xml[^>]*\?>", "", raw_svg).strip()
         cleaned = re.sub(r"<svg\b", f'<svg x="0" y="{y_off:.2f}"', cleaned, count=1)
         chunks.append(cleaned)

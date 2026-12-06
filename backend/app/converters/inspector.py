@@ -8,7 +8,7 @@ import fitz
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from app.config import FORMAT_MATRIX, PREVIEWS_DIR, TEMP_DIR
+from app.config import FORMAT_MATRIX, IMAGE_INPUT_FORMATS, PREVIEWS_DIR, TEMP_DIR
 from app.models import DocumentFingerprint, FontFingerprint, InspectResponse
 from app.utils.fonts import (
     int_color_to_hex,
@@ -406,6 +406,21 @@ def inspect_document(file_path: Path, file_id: str, original_filename: str) -> I
     if ext in ("psd", "psb"):
         from app.converters.design_formats import inspect_psd
         page_count, is_scanned, fp, previews = inspect_psd(file_path, file_id)
+        return InspectResponse(
+            file_id=file_id,
+            filename=original_filename,
+            ext=ext,
+            size_bytes=size_bytes,
+            page_count=page_count,
+            is_scanned=is_scanned,
+            fingerprint=fp,
+            recommended_targets=recommended,
+            preview_pages=previews,
+        )
+
+    if ext in IMAGE_INPUT_FORMATS:
+        from app.converters.design_formats import inspect_image
+        page_count, is_scanned, fp, previews = inspect_image(file_path, file_id)
         return InspectResponse(
             file_id=file_id,
             filename=original_filename,
