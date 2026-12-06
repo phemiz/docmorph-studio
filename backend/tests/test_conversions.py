@@ -620,18 +620,19 @@ def test_jpeg_and_image_upload_to_pdf_svg_vector_and_docx(tmp_path: Path):
     convert_to_pdf(src_jpg, out_pdf, ConversionOptions(preserve_background=True, auto_ocr=True))
     assert out_pdf.exists() and out_pdf.stat().st_size > 0
 
-    # 3. .jpg -> CorelDRAW-editable .svg (flow mode keeps crisp artwork + vector lines + OCR text; ocr mode traces pure vector <path>s)
+    # 3. .jpg -> CorelDRAW-editable ungrouped .svg (flow mode separates individual graphic objects + vector shapes + OCR text; ocr mode traces pure <path>s)
     out_svg_flow = tmp_path / "flyer_flow.svg"
     convert_doc_to_doc(src_jpg, out_svg_flow, "svg", mode="flow", options=ConversionOptions(preserve_background=True, auto_ocr=True))
     svg_flow_txt = out_svg_flow.read_text(encoding="utf-8")
     assert "<svg" in svg_flow_txt
-    assert 'id="Artwork_and_Graphics"' in svg_flow_txt
+    assert "<g" not in svg_flow_txt
+    assert 'id="Graphic_Object_' in svg_flow_txt or "<rect" in svg_flow_txt
 
     out_svg_vec = tmp_path / "flyer_ocr_vec.svg"
     convert_doc_to_doc(src_jpg, out_svg_vec, "svg", mode="ocr", options=ConversionOptions(preserve_background=True, auto_ocr=True))
     svg_vec_txt = out_svg_vec.read_text(encoding="utf-8")
     assert "<svg" in svg_vec_txt
-    assert 'id="Vector_Shapes"' in svg_vec_txt
+    assert "<g" not in svg_vec_txt
     assert "<path" in svg_vec_txt
 
     # 4. .jpg -> .docx
