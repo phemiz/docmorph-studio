@@ -293,6 +293,57 @@ def ppt_to_pdf_com(input_path: Path, pdf_path: Path) -> None:
     ppt_convert(input_path, pdf_path, "pdf")
 
 
+def find_coreldraw_exe() -> Optional[str]:
+    if os.name == "nt":
+        try:
+            import winreg
+            for key_path in (
+                r"CLSID\{ED740002-0830-48CB-98A7-AA817C56004F}\LocalServer32",
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, key_path) as k:
+                        val, _ = winreg.QueryValueEx(k, "")
+                        exe = val.strip().split("/")[0].strip().strip('"')
+                        if exe and os.path.isfile(exe):
+                            return exe
+                except Exception:
+                    pass
+            # Also check any CorelDRAW version ProgramsDir
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Corel\CorelDRAW") as base:
+                    i = 0
+                    while True:
+                        try:
+                            ver = winreg.EnumKey(base, i)
+                            i += 1
+                            with winreg.OpenKey(base, ver) as vk:
+                                pdir, _ = winreg.QueryValueEx(vk, "ProgramsDir")
+                                cand = os.path.join(pdir, "CorelDRW.exe")
+                                if os.path.isfile(cand):
+                                    return cand
+                        except OSError:
+                            break
+            except Exception:
+                pass
+        except Exception:
+            pass
+    for p in (
+        r"C:\Program Files\Corel\CorelDRAW Graphics Suite\26\Programs64\CorelDRW.exe",
+        r"C:\Program Files\Corel\CorelDRAW Graphics Suite\25\Programs64\CorelDRW.exe",
+        r"C:\Program Files\Corel\CorelDRAW Graphics Suite\24\Programs64\CorelDRW.exe",
+    ):
+        if os.path.isfile(p):
+            return p
+    return shutil.which("CorelDRW") or shutil.which("CorelDRW.exe")
+
+
+def open_in_coreldraw(file_path: Path) -> None:
+    exe = find_coreldraw_exe()
+    if not exe:
+        raise RuntimeError("CorelDRAW executable (CorelDRW.exe) was not found on this machine.")
+    subprocess.Popen([exe, str(file_path.resolve())])
+
+
 def _list_corel_pids() -> set[int]:
     if os.name != "nt":
         return set()
@@ -509,6 +560,7 @@ def get_engine_status() -> Dict[str, bool]:
         "word_com": _is_word_com_installed(),
         "powerpoint_com": _is_com_progid_installed("PowerPoint.Application"),
         "coreldraw_com": _is_com_progid_installed("CorelDRAW.Application"),
+        "coreldraw_exe": find_coreldraw_exe() is not None,
         "rapidocr": False,
         "pdf2docx": False,
         "psd_tools": False,

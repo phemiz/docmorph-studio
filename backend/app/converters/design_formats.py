@@ -652,7 +652,13 @@ def _raster_page_to_editable_svg(
     import cv2
 
     options = options or ConversionOptions()
-    rgb_img = img.convert("RGB")
+    rgb_full = img.convert("RGB")
+    # Work at <= 1500px for fast RapidOCR + clean inpainting (~2.5s instead of 18s on 3000px photos)
+    if max(rgb_full.size) > 1500:
+        rgb_img = rgb_full.copy()
+        rgb_img.thumbnail((1500, 1500), Image.Resampling.LANCZOS)
+    else:
+        rgb_img = rgb_full
     img_w, img_h = max(1, rgb_img.width), max(1, rgb_img.height)
     sx = page_w / img_w
     sy = page_h / img_h
@@ -660,12 +666,13 @@ def _raster_page_to_editable_svg(
     edge_bg = _sample_image_edge_bg(rgb_img) or "#FFFFFF"
     bg_rgb = tuple(int(edge_bg[i : i + 2], 16) for i in (1, 3, 5))
 
-    # 1. Extract horizontal editable text lines via RapidOCR & build tight ink-only inpaint mask
+    # 1. Extract horizontal editable text lines via RapidOCR & build tight proportional ink mask
     arr_rgb = np.asarray(rgb_img, dtype=np.uint8)
     text_elements: List[str] = []
     text_mask = np.zeros((img_h, img_w), dtype=np.uint8)
+    max_bh = 12
 
-    if options.auto_ocr or mode in ("ocr", "flow"):
+    if options.auto_ocr or mode in ("ocr", "flow", "exact"):
         try:
             from rapidocr_onnxruntime import RapidOCR
             ocr = RapidOCR()
@@ -694,6 +701,7 @@ def _raster_page_to_editable_svg(
                     bh = y1 - y0
                     if bw < 4 or bh < 4:
                         continue
+                    max_bh = max(max_bh, bh)
 
                     crop = arr_rgb[y0 : y1 + 1, x0 : x1 + 1]
                     ch, cw = crop.shape[:2]
@@ -701,17 +709,18 @@ def _raster_page_to_editable_svg(
                     local_bg = np.median(border, axis=0)
                     dists_2d = np.linalg.norm(crop.astype(np.int16) - local_bg, axis=2)
 
-                    # Tight ink-only mask so nearby borders, seals, or faint watermarks aren't wiped
-                    thresh = max(26.0, float(np.percentile(dists_2d, 70)))
+                    # Capture full stroke + 3D outline/shadow cleanly using proportional dilation
+                    thresh = max(18.0, float(np.percentile(dists_2d, 58)))
                     ink_2d = (dists_2d > thresh).astype(np.uint8) * 255
                     if not np.any(ink_2d):
                         continue
-                    ink_dilated = cv2.dilate(ink_2d, np.ones((3, 3), np.uint8), iterations=1)
+                    k_px = max(3, min(11, int(round(bh * 0.16)) | 1))
+                    ink_dilated = cv2.dilate(ink_2d, np.ones((k_px, k_px), np.uint8), iterations=1)
                     text_mask[y0 : y1 + 1, x0 : x1 + 1] = np.maximum(
                         text_mask[y0 : y1 + 1, x0 : x1 + 1], ink_dilated
                     )
 
-                    ink_pixels = crop[dists_2d > thresh]
+                    ink_pixels = crop[dists_2d > max(26.0, float(np.percentile(dists_2d, 74)))]
                     if len(ink_pixels) > 0:
                         ink_med = np.median(ink_pixels, axis=0).astype(int)
                         ink_hex = rgb_tuple_to_hex((int(ink_med[0]), int(ink_med[1]), int(ink_med[2])))
@@ -720,10 +729,10 @@ def _raster_page_to_editable_svg(
 
                     ink_ratio = float(np.count_nonzero(ink_2d)) / max(1, ch * cw)
                     box_h_pt = max(5.5, bh * sy)
-                    font_size_pt = round(box_h_pt * 0.80, 2)
-                    is_bold = ink_ratio >= 0.27 or (txt_clean.isupper() and box_h_pt >= 11.5)
+                    font_size_pt = round(box_h_pt * 0.78, 2)
+                    is_bold = ink_ratio >= 0.25 or (txt_clean.isupper() and box_h_pt >= 11.0)
                     avg_char_w = bw / max(1, len(txt_clean))
-                    if avg_char_w < bh * 0.44:
+                    if avg_char_w < bh * 0.38:
                         font_fam = resolve_font_name("Arial Narrow", options.font_overrides)
                         font_stack = f"{html_lib.escape(font_fam)}, Arial Narrow, Arial, sans-serif"
                     else:
@@ -732,12 +741,11 @@ def _raster_page_to_editable_svg(
 
                     tx = round(x0 * sx, 2)
                     ty = round((y1 - bh * 0.16) * sy, 2)
-                    target_len = round(bw * sx, 2)
                     weight_attr = ' font-weight="bold"' if is_bold else ""
-                    len_attr = f' textLength="{target_len}" lengthAdjust="spacingAndGlyphs"' if len(txt_clean) >= 3 and target_len > 8 else ""
+                    opacity_attr = ' fill-opacity="0"' if mode == "exact" else ""
                     text_elements.append(
                         f'<text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr} '
-                        f'font-size="{font_size_pt}" fill="{ink_hex}"{len_attr}>{html_lib.escape(txt_clean)}</text>'
+                        f'font-size="{font_size_pt}" fill="{ink_hex}"{opacity_attr}>{html_lib.escape(txt_clean)}</text>'
                     )
         except Exception:
             pass
@@ -753,12 +761,17 @@ def _raster_page_to_editable_svg(
         )
 
     if mode in ("exact", "flow"):
-        # High-fidelity artwork layer with ONLY horizontal text ink cleanly inpainted
-        art_img = rgb_img
-        if text_elements and np.any(text_mask):
-            bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
-            cleaned_bgr = cv2.inpaint(bgr, text_mask, 2, cv2.INPAINT_TELEA)
-            art_img = Image.fromarray(cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB))
+        if mode == "exact":
+            # Keep 100% original crisp artwork untouched for exact visual fidelity + selectable text overlay
+            art_img = rgb_full
+        else:
+            # Flow mode: cleanly remove horizontal text strokes so Editable_Text can be edited without ghosting
+            art_img = rgb_img
+            if text_elements and np.any(text_mask):
+                bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
+                inpaint_r = max(3, min(8, int(round(max_bh * 0.12))))
+                cleaned_bgr = cv2.inpaint(bgr, text_mask, inpaint_r, cv2.INPAINT_TELEA)
+                art_img = Image.fromarray(cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB))
 
         buf = io.BytesIO()
         art_img.save(buf, format="PNG")

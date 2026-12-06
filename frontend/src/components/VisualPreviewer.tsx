@@ -5,15 +5,17 @@ import {
   ChevronRight,
   Columns2,
   Download,
+  ExternalLink,
   Link2,
   Link2Off,
+  Loader2,
   RotateCcw,
   Sliders,
   Sparkles,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { getJobDownloadUrl, resolveApiUrl } from '../api/client'
+import { getJobDownloadUrl, openJobInCorelDraw, resolveApiUrl } from '../api/client'
 import { formatDurationMs } from '../constants/formats'
 import type { JobStatusResponse } from '../types/api'
 
@@ -38,6 +40,8 @@ export function VisualPreviewer({
   const [pageIdx, setPageIdx] = useState(0)
   const [sliderPos, setSliderPos] = useState(50)
   const [showWarnings, setShowWarnings] = useState(false)
+  const [openingCorel, setOpeningCorel] = useState(false)
+  const [corelMsg, setCorelMsg] = useState<string | null>(null)
 
   const leftPaneRef = useRef<HTMLDivElement | null>(null)
   const rightPaneRef = useRef<HTMLDivElement | null>(null)
@@ -92,6 +96,21 @@ export function VisualPreviewer({
   const isHighFidelity = fidelityScore !== null && fidelityScore !== undefined && fidelityScore >= 85
   const warnings = job.warnings || []
   const downloadHref = getJobDownloadUrl(job.job_id, job.download_url)
+  const outExt = (job.output_filename || '').split('.').pop()?.toLowerCase() || ''
+  const canOpenInCorel = ['svg', 'cdr', 'pdf', 'psd'].includes(outExt)
+
+  const handleOpenInCorel = async () => {
+    setOpeningCorel(true)
+    setCorelMsg(null)
+    try {
+      await openJobInCorelDraw(job.job_id)
+      setCorelMsg('Launched in CorelDRAW — press Ctrl+U (Ungroup All) inside CorelDRAW to edit individual elements.')
+    } catch (err) {
+      setCorelMsg(err instanceof Error ? err.message : 'Unable to launch CorelDRAW.')
+    } finally {
+      setOpeningCorel(false)
+    }
+  }
 
   const zoomIdx = ZOOM_LEVELS.indexOf(zoom as (typeof ZOOM_LEVELS)[number])
 
@@ -159,7 +178,7 @@ export function VisualPreviewer({
         </div>
 
         {/* Action Buttons */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onConvertAnother}
@@ -168,6 +187,17 @@ export function VisualPreviewer({
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Convert Another</span>
           </button>
+          {canOpenInCorel && (
+            <button
+              type="button"
+              disabled={openingCorel}
+              onClick={() => void handleOpenInCorel()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dm-accent/40 bg-dm-tint hover:bg-dm-accent hover:text-white text-dm-accent text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {openingCorel ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
+              <span>{openingCorel ? 'Opening CorelDRAW...' : 'Open in CorelDRAW'}</span>
+            </button>
+          )}
           <a
             href={downloadHref}
             download={job.output_filename || undefined}
@@ -179,11 +209,17 @@ export function VisualPreviewer({
         </div>
       </div>
 
+      {corelMsg && (
+        <div className="px-4 py-2 border-b border-dm-border bg-dm-subtle text-[11px] text-dm-text">
+          {corelMsg}
+        </div>
+      )}
+
       {job.output_filename?.toLowerCase().endsWith('.svg') && (
         <div className="px-4 py-2 border-b border-dm-border bg-dm-tint/50 text-[11px] text-dm-text flex items-center gap-2">
           <Sparkles className="w-3.5 h-3.5 text-dm-accent shrink-0" />
           <span>
-            <strong>CorelDRAW Tip:</strong> Drag this <span className="font-mono-metric">.svg</span> file straight into an open CorelDRAW workspace (or right-click → <em>Open with → CorelDRAW</em>, since double-clicking opens it in a browser), then press <span className="font-mono-metric font-semibold">Ctrl+U</span> (<em>Ungroup All</em>) to edit text, vectors, and backgrounds individually.
+            <strong>Why does Windows show a Firefox/Browser icon?</strong> Windows gives <span className="font-mono-metric">.svg</span> files your default browser&apos;s icon, even though it is a full vector graphics file. Click <strong>Open in CorelDRAW</strong> above, or drag the downloaded <span className="font-mono-metric">.svg</span> directly into an open CorelDRAW workspace (or <em>Right-click → Open with → CorelDRAW</em>) and press <span className="font-mono-metric font-semibold">Ctrl+U</span> (<em>Ungroup All</em>) to edit layers.
           </span>
         </div>
       )}

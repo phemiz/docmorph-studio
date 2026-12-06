@@ -37,7 +37,7 @@ from app.models import (
     JobStatusResponse,
 )
 from app.utils.fonts import get_system_font_list
-from app.utils.office import get_engine_status
+from app.utils.office import get_engine_status, open_in_coreldraw
 
 router = APIRouter(prefix="/api")
 
@@ -488,6 +488,31 @@ def delete_history_item(job_id: str) -> Dict[str, Any]:
     if prev_dir.exists():
         shutil.rmtree(prev_dir, ignore_errors=True)
     return {"deleted": True, "job_id": job_id}
+
+
+@router.post("/jobs/{job_id}/open-in-coreldraw")
+def open_job_in_coreldraw(job_id: str) -> Dict[str, Any]:
+    with _STATE_LOCK:
+        job = _JOBS.get(job_id)
+    out_path = Path(job["output_path"]) if job and job.get("output_path") else None
+    out_name = job.get("output_filename") if job else None
+    if not out_path or not out_path.exists():
+        matches = list(OUTPUTS_DIR.glob(f"{job_id}_*"))
+        if matches:
+            out_path = matches[0]
+            out_name = out_path.name[len(job_id) + 1 :]
+    if not out_path or not out_path.exists():
+        raise HTTPException(status_code=404, detail="Converted output file not found.")
+
+    clean_dir = TEMP_DIR / "open" / job_id
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    clean_file = clean_dir / (out_name or out_path.name)
+    shutil.copy2(str(out_path), str(clean_file))
+    try:
+        open_in_coreldraw(clean_file)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"launched": True, "path": str(clean_file)}
 
 
 @router.get("/files/{file_id}/preview/{kind}/{page}")

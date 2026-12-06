@@ -108,3 +108,10 @@ export function deleteHistoryItem(jobId: string): Promise<{ deleted?: boolean; s
     method: 'DELETE',
   })
 }
+
+export function openJobInCorelDraw(jobId: string): Promise<{ launched: boolean; path: string }> {
+  return requestJson<{ launched: boolean; path: string }>(
+    `/api/jobs/${encodeURIComponent(jobId)}/open-in-coreldraw`,
+    { method: 'POST' },
+  )
+}
