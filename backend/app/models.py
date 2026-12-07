@@ -34,8 +34,15 @@ class InspectResponse(BaseModel):
     preview_pages: List[str] = Field(default_factory=list)
 
 
+class TextReplacement(BaseModel):
+    find: str = ""
+    replace: str = ""
+
+
 class ConversionOptions(BaseModel):
     font_overrides: Dict[str, str] = Field(default_factory=dict)
+    color_overrides: Dict[str, str] = Field(default_factory=dict)
+    text_replacements: List[TextReplacement] = Field(default_factory=list)
     preserve_background: bool = True
     embed_fonts: bool = True
     auto_ocr: bool = True
@@ -53,7 +60,7 @@ class ConversionOptions(BaseModel):
 class ConvertRequest(BaseModel):
     file_id: str
     target_format: str
-    mode: str = "exact"
+    mode: str = "flow"
     options: ConversionOptions = Field(default_factory=ConversionOptions)
 
 
@@ -68,7 +75,7 @@ class JobStatusResponse(BaseModel):
     source_filename: str = ""
     source_ext: str = ""
     target_format: str = ""
-    mode: str = "exact"
+    mode: str = "flow"
     status: str
     stage: str
     progress: int

@@ -17,7 +17,15 @@ import numpy as np
 from PIL import Image
 
 from app.models import ConversionOptions, DocumentFingerprint, FontFingerprint
-from app.utils.fonts import is_font_installed, is_near_white, resolve_font_name, rgb_tuple_to_hex, suggest_fallback_font
+from app.utils.fonts import (
+    apply_color_override,
+    apply_text_replacements,
+    is_font_installed,
+    is_near_white,
+    resolve_font_name,
+    rgb_tuple_to_hex,
+    suggest_fallback_font,
+)
 
 # Cached singletons for speed across single & batch jobs
 _OCR_ENGINE = None
@@ -1005,6 +1013,7 @@ def decompose_raster_to_editable_svg(
                 if not ok_bot:
                     continue
 
+            st_hex = apply_color_override(st_hex, options.color_overrides) or st_hex
             seen_rects.append((rx, ry, rw, rh))
             dash_attr = f' stroke-dasharray="{dash_str}"' if dash_str else ""
             layer3_shapes.append(
@@ -1055,6 +1064,7 @@ def decompose_raster_to_editable_svg(
                     circ_step_pt = (2.0 * math.pi * cr_i * sx) / len(ring_samples)
                     ok_c, c_hex, c_dash = _detect_dash_pattern(np.asarray(ring_samples, dtype=np.uint8), bg_rgb, circ_step_pt)
                     if ok_c and c_hex:
+                        c_hex = apply_color_override(c_hex, options.color_overrides) or c_hex
                         dash_attr = f' stroke-dasharray="{c_dash}"' if c_dash else ""
                         layer3_shapes.append(
                             f'    <circle cx="{cx_i * sx:.2f}" cy="{cy_i * sy:.2f}" r="{cr_i * sx:.2f}" '
@@ -1123,6 +1133,7 @@ def decompose_raster_to_editable_svg(
                     line_samps = band_v[np.arange(band_v.shape[0]), np.argmax(b_delta, axis=1)]
                 ok_l, stroke_hex, l_dash = _detect_dash_pattern(line_samps, bg_rgb, sx if is_horiz else sy)
                 if ok_l and stroke_hex:
+                    stroke_hex = apply_color_override(stroke_hex, options.color_overrides) or stroke_hex
                     seen_lines.append((lx1, ly1, lx2, ly2))
                     dash_attr = f' stroke-dasharray="{l_dash}"' if l_dash else ""
                     layer3_shapes.append(
@@ -1197,9 +1208,10 @@ def decompose_raster_to_editable_svg(
     # Layer 1: Background Fills, Guilloche Security Patterns & Watermarks
     # -------------------------------------------------------------------------
     layer1_bg: List[str] = []
+    edge_bg_out = apply_color_override(edge_bg, options.color_overrides) or edge_bg
     if options.preserve_background:
         layer1_bg.append(
-            f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg}"/>'
+            f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg_out}"/>'
         )
         # Inpaint ONLY extracted text strokes, vector shapes, and Layer 2 foreground artwork -> preserves 100% of
         # subtle guilloche paper security pattern + unclipped diagonal 'SAMPLE ONLY' watermarks!
@@ -1240,7 +1252,10 @@ def decompose_raster_to_editable_svg(
         kx = float(tb.get("kx_stretch", 1.0))
         tx_shift = tx * (1.0 - kx)
         tf_attr = f' transform="matrix({kx:.4f} 0 0 1 {tx_shift:.2f} 0)"' if abs(kx - 1.0) > 0.04 else ""
-        esc_txt = html_lib.escape(tb["text"])
+        rendered_txt = apply_text_replacements(tb["text"], options.text_replacements)
+        esc_txt = html_lib.escape(rendered_txt)
+        text_color = apply_color_override(tb["color"], options.color_overrides) or tb["color"]
+        rim_col = apply_color_override(tb["rim_hex"], options.color_overrides) if tb["rim_hex"] else None
 
         if tb["has_shadow"]:
             tx_s = tx + 1.1
@@ -1249,20 +1264,20 @@ def decompose_raster_to_editable_svg(
                 f'    <text x="{tx_s:.2f}" y="{ty + 1.1:.2f}" font-family="{font_stack}"{weight_attr}{style_attr} '
                 f'font-size="{font_size_pt}" fill="#000000" fill-opacity="0.22"{ls_attr}{tf_s_attr}>{esc_txt}</text>'
             )
-        if tb["rim_hex"]:
+        if rim_col:
             stroke_w = max(0.7, min(font_size_pt * 0.12, tb["erode_k"] * sx * 1.5))
             layer4_text.append(
                 f'    <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr}{style_attr} '
-                f'font-size="{font_size_pt}" fill="none" stroke="{tb["rim_hex"]}" '
+                f'font-size="{font_size_pt}" fill="none" stroke="{rim_col}" '
                 f'stroke-width="{stroke_w:.2f}" stroke-linejoin="round"{ls_attr}{tf_attr}>{esc_txt}</text>'
             )
         heavy_stroke_attr = ""
-        if not tb["rim_hex"] and tb.get("heavy_display_fill"):
+        if not rim_col and tb.get("heavy_display_fill"):
             sw = max(0.5, min(0.9, font_size_pt * 0.025))
-            heavy_stroke_attr = f' stroke="{tb["color"]}" stroke-width="{sw:.2f}" stroke-linejoin="round"'
+            heavy_stroke_attr = f' stroke="{text_color}" stroke-width="{sw:.2f}" stroke-linejoin="round"'
         layer4_text.append(
             f'    <text x="{tx}" y="{ty}" font-family="{font_stack}"{weight_attr}{style_attr} '
-            f'font-size="{font_size_pt}" fill="{tb["color"]}"{heavy_stroke_attr}{ls_attr}{tf_attr}>{esc_txt}</text>'
+            f'font-size="{font_size_pt}" fill="{text_color}"{heavy_stroke_attr}{ls_attr}{tf_attr}>{esc_txt}</text>'
         )
 
     svg_parts: List[str] = [

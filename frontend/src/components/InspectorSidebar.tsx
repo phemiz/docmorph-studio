@@ -4,13 +4,19 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  FileDown,
   Palette,
+  Plus,
+  Replace,
   RotateCcw,
   Search,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Type,
+  Wand2,
 } from 'lucide-react'
+import { downloadExtractedPagesPdf } from '../api/client'
 import type {
   ConversionOptions,
   DetectedFont,
@@ -18,6 +24,7 @@ import type {
   InspectResponse,
   OcrLanguage,
   PdfTextTheme,
+  TextReplacementItem,
 } from '../types/api'
 
 interface InspectorSidebarProps {
@@ -143,24 +150,66 @@ function FontOverridePicker({ font, value, systemFonts, onChange }: FontOverride
   )
 }
 
-function ColorSwatchList({ title, colors }: { title: string; colors: string[] }) {
+function ColorSwatchList({
+  title,
+  colors,
+  colorOverrides,
+  onOverrideColor,
+}: {
+  title: string
+  colors: string[]
+  colorOverrides: Record<string, string>
+  onOverrideColor: (srcHex: string, nextHex: string) => void
+}) {
   if (!colors || colors.length === 0) return null
   return (
     <div>
-      <div className="text-[11px] font-medium text-dm-secondary mb-1.5">{title}</div>
+      <div className="text-[11px] font-medium text-dm-secondary mb-1.5 flex items-center justify-between">
+        <span>{title}</span>
+        <span className="text-[10px] text-dm-secondary/80">Click swatch to recolor</span>
+      </div>
       <div className="flex flex-wrap gap-1.5">
-        {colors.slice(0, 12).map((hex) => (
-          <div
-            key={`${title}-${hex}`}
-            className="flex items-center gap-1.5 px-2 py-1 rounded-md border border-dm-border bg-dm-canvas"
-          >
-            <span
-              className="w-3 h-3 rounded-xs border border-dm-border shrink-0"
-              style={{ backgroundColor: hex }}
-            />
-            <span className="font-mono-metric text-[11px] text-dm-text">{hex.toUpperCase()}</span>
-          </div>
-        ))}
+        {colors.slice(0, 12).map((hex) => {
+          const norm = hex.toUpperCase()
+          const mapped = colorOverrides[norm] || colorOverrides[hex]
+          const displayHex = (mapped || norm).toUpperCase()
+          return (
+            <div
+              key={`${title}-${norm}`}
+              className={`relative flex items-center gap-1.5 px-2 py-1 rounded-md border bg-dm-canvas transition-colors ${
+                mapped ? 'border-dm-accent' : 'border-dm-border'
+              }`}
+            >
+              <label
+                className="relative cursor-pointer flex items-center gap-1.5"
+                title={mapped ? `Remapped ${norm} -> ${displayHex}` : `Click to replace ${norm}`}
+              >
+                <span
+                  className="w-3.5 h-3.5 rounded-xs border border-dm-border shrink-0"
+                  style={{ backgroundColor: displayHex }}
+                />
+                <input
+                  type="color"
+                  value={displayHex.length === 7 ? displayHex : '#000000'}
+                  onChange={(e) => onOverrideColor(norm, e.target.value.toUpperCase())}
+                  className="sr-only"
+                  aria-label={`Recolor ${norm}`}
+                />
+                <span className="font-mono-metric text-[11px] text-dm-text">{displayHex}</span>
+              </label>
+              {mapped && (
+                <button
+                  type="button"
+                  onClick={() => onOverrideColor(norm, '')}
+                  title={`Reset ${norm}`}
+                  className="text-[10px] text-dm-accent hover:text-dm-text cursor-pointer"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          )
+        })}
       </div>
     </div>
   )
@@ -210,9 +259,16 @@ export function InspectorSidebar({
   onChangeOptions,
   onResetOptions,
 }: InspectorSidebarProps) {
+  const [extractingPages, setExtractingPages] = useState(false)
+  const [findDraft, setFindDraft] = useState('')
+  const [replaceDraft, setReplaceDraft] = useState('')
+
   if (!open) return null
 
   const fingerprint = inspect?.fingerprint
+  const colorOverrides = options.color_overrides || {}
+  const textReplacements = options.text_replacements || []
+
   const updateOption = <K extends keyof ConversionOptions>(key: K, value: ConversionOptions[K]) => {
     onChangeOptions({ ...options, [key]: value })
   }
@@ -225,6 +281,58 @@ export function InspectorSidebar({
       nextOverrides[fontName] = overrideValue
     }
     updateOption('font_overrides', nextOverrides)
+  }
+
+  const handleColorOverride = (srcHex: string, nextHex: string) => {
+    const next = { ...colorOverrides }
+    if (!nextHex || nextHex.toUpperCase() === srcHex.toUpperCase()) {
+      delete next[srcHex]
+    } else {
+      next[srcHex] = nextHex.toUpperCase()
+    }
+    updateOption('color_overrides', next)
+  }
+
+  const handleAddReplacement = () => {
+    const f = findDraft.trim()
+    if (!f) return
+    const next: TextReplacementItem[] = [
+      ...textReplacements.filter((r) => r.find !== f),
+      { find: f, replace: replaceDraft },
+    ]
+    updateOption('text_replacements', next)
+    setFindDraft('')
+    setReplaceDraft('')
+  }
+
+  const handleRemoveReplacement = (findStr: string) => {
+    updateOption(
+      'text_replacements',
+      textReplacements.filter((r) => r.find !== findStr),
+    )
+  }
+
+  const handleExtractPagesPdf = async () => {
+    if (!inspect) return
+    setExtractingPages(true)
+    try {
+      const stem = inspect.filename.replace(/\.[^/.]+$/, '') || 'document'
+      await downloadExtractedPagesPdf(inspect.file_id, options.page_range || '', `${stem}_pages.pdf`)
+    } catch {
+      // Ignore transient errors cleanly
+    } finally {
+      setExtractingPages(false)
+    }
+  }
+
+  const applyWorkflowPreset = (preset: 'print' | 'office' | 'fast') => {
+    if (preset === 'print') {
+      onChangeOptions({ ...options, preserve_background: true, embed_fonts: true, auto_ocr: true, dpi: 600 })
+    } else if (preset === 'office') {
+      onChangeOptions({ ...options, preserve_background: true, embed_fonts: true, auto_ocr: true, dpi: 300 })
+    } else {
+      onChangeOptions({ ...options, preserve_background: true, embed_fonts: false, auto_ocr: true, dpi: 150 })
+    }
   }
 
   return (
@@ -357,20 +465,52 @@ export function InspectorSidebar({
               {fingerprint.page_background_color && (
                 <div>
                   <div className="text-[11px] font-medium text-dm-secondary mb-1.5">Page Background</div>
-                  <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-dm-border bg-dm-canvas">
-                    <span
-                      className="w-3.5 h-3.5 rounded-xs border border-dm-border"
-                      style={{ backgroundColor: fingerprint.page_background_color }}
-                    />
-                    <span className="font-mono-metric text-xs text-dm-text">
-                      {fingerprint.page_background_color.toUpperCase()}
-                    </span>
-                  </div>
+                  {(() => {
+                    const bgNorm = fingerprint.page_background_color.toUpperCase()
+                    const mappedBg = (colorOverrides[bgNorm] || bgNorm).toUpperCase()
+                    return (
+                      <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-dm-border bg-dm-canvas">
+                        <label className="flex items-center gap-2 cursor-pointer" title="Click to recolor page background">
+                          <span
+                            className="w-3.5 h-3.5 rounded-xs border border-dm-border"
+                            style={{ backgroundColor: mappedBg }}
+                          />
+                          <input
+                            type="color"
+                            value={mappedBg.length === 7 ? mappedBg : '#FFFFFF'}
+                            onChange={(e) => handleColorOverride(bgNorm, e.target.value.toUpperCase())}
+                            className="sr-only"
+                          />
+                          <span className="font-mono-metric text-xs text-dm-text">{mappedBg}</span>
+                        </label>
+                        {colorOverrides[bgNorm] && (
+                          <button
+                            type="button"
+                            onClick={() => handleColorOverride(bgNorm, '')}
+                            className="text-xs text-dm-accent cursor-pointer"
+                            title="Reset background color"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })()}
                 </div>
               )}
 
-              <ColorSwatchList title="Text Colors" colors={fingerprint.text_colors} />
-              <ColorSwatchList title="Fill & Highlight Colors" colors={fingerprint.background_colors} />
+              <ColorSwatchList
+                title="Text Colors"
+                colors={fingerprint.text_colors}
+                colorOverrides={colorOverrides}
+                onOverrideColor={handleColorOverride}
+              />
+              <ColorSwatchList
+                title="Fill & Highlight Colors"
+                colors={fingerprint.background_colors}
+                colorOverrides={colorOverrides}
+                onOverrideColor={handleColorOverride}
+              />
 
               {!fingerprint.page_background_color &&
                 fingerprint.text_colors.length === 0 &&
@@ -384,7 +524,107 @@ export function InspectorSidebar({
 
       {/* Section 2: Precision Controls */}
       <div className="p-4 space-y-4">
-        <h3 className="text-xs font-semibold text-dm-text">Precision Controls</h3>
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-semibold text-dm-text">Precision Controls</h3>
+          <span className="inline-flex items-center gap-1 text-[10px] text-dm-accent font-medium">
+            <Wand2 className="w-3 h-3" />
+            Pro Studio
+          </span>
+        </div>
+
+        {/* Quick Export Presets */}
+        <div className="grid grid-cols-3 gap-1.5">
+          <button
+            type="button"
+            onClick={() => applyWorkflowPreset('print')}
+            className="px-2 py-1.5 rounded-md border border-dm-border bg-dm-canvas hover:border-dm-accent text-[11px] font-medium text-dm-text cursor-pointer transition-colors"
+            title="600 DPI Print / Design Master"
+          >
+            Print 600
+          </button>
+          <button
+            type="button"
+            onClick={() => applyWorkflowPreset('office')}
+            className="px-2 py-1.5 rounded-md border border-dm-border bg-dm-canvas hover:border-dm-accent text-[11px] font-medium text-dm-text cursor-pointer transition-colors"
+            title="Balanced 300 DPI Editable Flow"
+          >
+            Office 300
+          </button>
+          <button
+            type="button"
+            onClick={() => applyWorkflowPreset('fast')}
+            className="px-2 py-1.5 rounded-md border border-dm-border bg-dm-canvas hover:border-dm-accent text-[11px] font-medium text-dm-text cursor-pointer transition-colors"
+            title="Compact 150 DPI Web Share"
+          >
+            Web Fast
+          </button>
+        </div>
+
+        {/* Live Find & Replace Rules */}
+        <div className="rounded-lg border border-dm-border bg-dm-subtle p-2.5 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-dm-text">
+              <Replace className="w-3.5 h-3.5 text-dm-accent" />
+              <span>Live Find &amp; Replace</span>
+            </span>
+            {textReplacements.length > 0 && (
+              <span className="font-mono-metric text-[10px] px-1.5 py-0.5 rounded bg-dm-tint text-dm-accent">
+                {textReplacements.length} active
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 gap-1.5">
+            <input
+              type="text"
+              value={findDraft}
+              onChange={(e) => setFindDraft(e.target.value)}
+              placeholder="Find text or [PLACEHOLDER]"
+              className="w-full px-2 py-1 rounded border border-dm-border bg-dm-canvas text-[11px] text-dm-text placeholder:text-dm-secondary focus:outline-none focus:border-dm-accent"
+            />
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={replaceDraft}
+                onChange={(e) => setReplaceDraft(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && handleAddReplacement()}
+                placeholder="Replace with..."
+                className="flex-1 min-w-0 px-2 py-1 rounded border border-dm-border bg-dm-canvas text-[11px] text-dm-text placeholder:text-dm-secondary focus:outline-none focus:border-dm-accent"
+              />
+              <button
+                type="button"
+                onClick={handleAddReplacement}
+                disabled={!findDraft.trim()}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-dm-accent text-white text-[11px] font-medium disabled:opacity-40 cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+                Add
+              </button>
+            </div>
+          </div>
+          {textReplacements.length > 0 && (
+            <div className="space-y-1 max-h-24 overflow-y-auto pt-1">
+              {textReplacements.map((rule) => (
+                <div
+                  key={rule.find}
+                  className="flex items-center justify-between gap-1.5 px-2 py-1 rounded bg-dm-canvas border border-dm-border text-[11px]"
+                >
+                  <span className="truncate text-dm-text">
+                    <span className="font-mono-metric">{rule.find}</span> →{' '}
+                    <span className="font-semibold text-dm-accent">{rule.replace || '(empty)'}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveReplacement(rule.find)}
+                    className="text-dm-secondary hover:text-dm-error cursor-pointer shrink-0"
+                    title="Remove rule"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
 
         <div className="space-y-2 divide-y divide-dm-border/60">
           <ToggleRow
@@ -428,11 +668,25 @@ export function InspectorSidebar({
           </div>
         </div>
 
-        {/* Page Range */}
+        {/* Page Range & Quick Page Extractor */}
         <div>
-          <label htmlFor="page-range-input" className="block text-xs font-medium text-dm-text mb-1.5">
-            Page Range
-          </label>
+          <div className="flex items-center justify-between mb-1.5">
+            <label htmlFor="page-range-input" className="block text-xs font-medium text-dm-text">
+              Page Range
+            </label>
+            {inspect && inspect.page_count > 1 && (
+              <button
+                type="button"
+                disabled={extractingPages}
+                onClick={() => void handleExtractPagesPdf()}
+                className="inline-flex items-center gap-1 text-[10px] font-medium text-dm-accent hover:underline cursor-pointer disabled:opacity-50"
+                title="Extract the specified page range directly as a standalone multi-page PDF"
+              >
+                <FileDown className="w-3 h-3" />
+                <span>{extractingPages ? 'Extracting...' : 'Extract PDF'}</span>
+              </button>
+            )}
+          </div>
           <input
             id="page-range-input"
             type="text"

@@ -54,7 +54,7 @@ export function BatchQueueWorkspace({
 }: BatchQueueWorkspaceProps) {
   const [dragging, setDragging] = useState(false)
   const [globalFormat, setGlobalFormat] = useState('pdf')
-  const [globalMode, setGlobalMode] = useState<FidelityProfile>('exact')
+  const [globalMode, setGlobalMode] = useState<FidelityProfile>('flow')
   const [submitting, setSubmitting] = useState(false)
   const [batchStatus, setBatchStatus] = useState<BatchStatusResponse | null>(null)
   const [batchError, setBatchError] = useState<string | null>(null)
@@ -76,7 +76,7 @@ export function BatchQueueWorkspace({
         inspectError: null,
         inspect: null,
         targetFormat: getDefaultTarget(ext, formats),
-        mode: 'exact',
+        mode: 'flow',
       }
     })
 
@@ -95,7 +95,7 @@ export function BatchQueueWorkspace({
                     inspecting: false,
                     inspect: res,
                     targetFormat: getDefaultTarget(res.ext, formats, res.recommended_targets),
-                    mode: res.is_scanned ? 'ocr' : item.mode,
+                    mode: item.mode,
                   }
                 : item,
             ),

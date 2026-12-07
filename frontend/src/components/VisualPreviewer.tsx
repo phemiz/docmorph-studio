@@ -35,10 +35,15 @@ interface VisualPreviewerProps {
 }
 
 interface LaunchFeedback {
-  kind: 'success' | 'error'
+  kind: 'success' | 'error' | 'fallback'
   text: string
   savedPath?: string | null
   url?: string | null
+  downloadUrl?: string | null
+  exportExt?: string
+  pageCount?: number
+  failedAppId?: string
+  failedAppName?: string
 }
 
 function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
@@ -47,6 +52,7 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
   const isRaster = ['psd', 'psb', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff'].includes(e)
   const isWordDoc = ['docx', 'doc', 'odt', 'rtf', 'txt', 'md', 'html'].includes(e)
   const isSlides = ['pptx', 'ppt', 'ppsx', 'pps', 'potx', 'pptm', 'odp'].includes(e)
+  const isSheet = ['xlsx', 'csv'].includes(e)
 
   return [
     {
@@ -55,44 +61,26 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'offline',
       installed: false,
       recommended: isVector,
-      description: 'Vector illustration & page layout',
-      formats: ['svg', 'cdr', 'pdf', 'psd'],
+      description: 'Exports 1:1 multi-page vector PDF (separate Page tabs & live text)',
+      formats: ['svg', 'cdr', 'pdf', 'psd', 'docx', 'pptx'],
     },
     {
-      id: 'photoshop',
-      name: 'Adobe Photoshop',
+      id: 'illustrator',
+      name: 'Adobe Illustrator',
       mode: 'offline',
       installed: false,
-      recommended: isRaster,
-      description: 'Raster & layered PSD editing',
-      formats: ['psd', 'psb', 'png', 'jpg', 'svg', 'pdf'],
+      recommended: isVector,
+      description: 'Exports 1:1 multi-artboard vector PDF with editable paths',
+      formats: ['svg', 'pdf', 'cdr', 'eps', 'ai', 'psd'],
     },
     {
-      id: 'word',
-      name: 'Microsoft Word',
-      mode: 'offline',
-      installed: false,
-      recommended: isWordDoc,
-      description: 'Rich text & document layout',
-      formats: ['docx', 'doc', 'odt', 'rtf', 'pdf', 'html', 'txt'],
-    },
-    {
-      id: 'powerpoint',
-      name: 'Microsoft PowerPoint',
-      mode: 'offline',
-      installed: false,
-      recommended: isSlides,
-      description: 'Slide deck editing',
-      formats: ['pptx', 'ppt', 'ppsx', 'odp', 'pdf'],
-    },
-    {
-      id: 'libreoffice',
-      name: 'LibreOffice',
+      id: 'affinity_designer',
+      name: 'Affinity Designer',
       mode: 'offline',
       installed: false,
       recommended: false,
-      description: 'Open-source office suite',
-      formats: ['odt', 'docx', 'rtf', 'pptx', 'pdf', 'svg'],
+      description: 'Exports 1:1 multi-page vector PDF with distinct artboards',
+      formats: ['svg', 'pdf', 'psd'],
     },
     {
       id: 'inkscape',
@@ -100,8 +88,71 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'offline',
       installed: false,
       recommended: e === 'svg',
-      description: 'Open-source SVG vector editor',
+      description: 'Exports multi-page vector PDF or crisp SVG layers',
       formats: ['svg', 'pdf'],
+    },
+    {
+      id: 'word',
+      name: 'Microsoft Word',
+      mode: 'offline',
+      installed: false,
+      recommended: isWordDoc,
+      description: 'Exports multi-page DOCX preserving page breaks & orientations',
+      formats: ['docx', 'doc', 'odt', 'rtf', 'pdf', 'html', 'txt'],
+    },
+    {
+      id: 'libreoffice',
+      name: 'LibreOffice Writer',
+      mode: 'offline',
+      installed: false,
+      recommended: false,
+      description: 'Exports multi-page DOCX with explicit section & page breaks',
+      formats: ['odt', 'docx', 'rtf', 'pdf', 'html'],
+    },
+    {
+      id: 'wps_writer',
+      name: 'WPS Writer',
+      mode: 'offline',
+      installed: false,
+      recommended: false,
+      description: 'Exports structured multi-page DOCX for WPS Office',
+      formats: ['docx', 'doc', 'rtf', 'pdf'],
+    },
+    {
+      id: 'powerpoint',
+      name: 'Microsoft PowerPoint',
+      mode: 'offline',
+      installed: false,
+      recommended: isSlides,
+      description: 'Exports multi-slide PPTX (1 original page -> 1 editable slide)',
+      formats: ['pptx', 'ppt', 'ppsx', 'odp', 'pdf'],
+    },
+    {
+      id: 'libreoffice_impress',
+      name: 'LibreOffice Impress',
+      mode: 'offline',
+      installed: false,
+      recommended: false,
+      description: 'Exports multi-slide PPTX mapping each page 1:1 to a slide',
+      formats: ['pptx', 'ppt', 'odp', 'pdf'],
+    },
+    {
+      id: 'excel',
+      name: 'Microsoft Excel',
+      mode: 'offline',
+      installed: false,
+      recommended: isSheet,
+      description: 'Open spreadsheets cleanly in Microsoft Excel',
+      formats: ['xlsx', 'csv'],
+    },
+    {
+      id: 'photoshop',
+      name: 'Adobe Photoshop',
+      mode: 'offline',
+      installed: false,
+      recommended: isRaster,
+      description: 'Exports multi-page PDF / PSD so every page opens as an artboard',
+      formats: ['psd', 'psb', 'png', 'jpg', 'svg', 'pdf'],
     },
     {
       id: 'gimp',
@@ -109,8 +160,17 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'offline',
       installed: false,
       recommended: false,
-      description: 'Open-source raster & PSD editor',
+      description: 'Exports multi-page PDF / layered raster for page-by-page editing',
       formats: ['psd', 'png', 'jpg', 'pdf', 'svg'],
+    },
+    {
+      id: 'paintnet',
+      name: 'Paint.NET',
+      mode: 'offline',
+      installed: false,
+      recommended: false,
+      description: 'Exports 300 DPI page-numbered PNG bundle',
+      formats: ['png', 'jpg', 'bmp', 'pdf', 'svg'],
     },
     {
       id: 'system_default',
@@ -127,7 +187,7 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'online',
       installed: true,
       recommended: isVector,
-      description: 'Browser vector editor (SVG, PDF, CDR, AI)',
+      description: 'Browser vector editor (multi-page PDF, SVG, CDR, AI)',
       url: 'https://www.vectorpea.com/',
       formats: ['svg', 'pdf', 'cdr'],
     },
@@ -137,7 +197,7 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'online',
       installed: true,
       recommended: isRaster || e === 'svg',
-      description: 'Browser PSD, SVG & PDF editor',
+      description: 'Browser PSD, multi-page PDF & SVG editor',
       url: 'https://www.photopea.com/',
       formats: ['psd', 'psb', 'svg', 'pdf', 'png', 'jpg'],
     },
@@ -157,7 +217,7 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'online',
       installed: true,
       recommended: false,
-      description: 'Import PDF, SVG, PPTX or DOCX designs',
+      description: 'Import multi-page PDF, PPTX or DOCX designs',
       url: 'https://www.canva.com/',
       formats: ['pdf', 'svg', 'pptx', 'docx', 'png', 'jpg'],
     },
@@ -167,7 +227,7 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'online',
       installed: true,
       recommended: e === 'svg',
-      description: 'Collaborative SVG & UI design canvas',
+      description: 'Import multi-page PDF frames or SVG vectors',
       url: 'https://www.figma.com/',
       formats: ['svg', 'png', 'jpg', 'pdf'],
     },
@@ -177,7 +237,7 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'online',
       installed: true,
       recommended: isWordDoc,
-      description: 'Online collaborative document editor',
+      description: 'Online multi-page DOCX document editor',
       url: 'https://docs.google.com/document/',
       formats: ['docx', 'doc', 'odt', 'rtf', 'txt', 'html'],
     },
@@ -187,17 +247,27 @@ function getFallbackOpenTargets(ext: string): OpenTargetItem[] {
       mode: 'online',
       installed: true,
       recommended: isSlides,
-      description: 'Online presentation editor',
+      description: 'Online multi-slide presentation editor',
       url: 'https://docs.google.com/presentation/',
       formats: ['pptx', 'ppt', 'odp'],
+    },
+    {
+      id: 'google_sheets',
+      name: 'Google Sheets',
+      mode: 'online',
+      installed: true,
+      recommended: isSheet,
+      description: 'Online spreadsheet editor',
+      url: 'https://docs.google.com/spreadsheets/',
+      formats: ['xlsx', 'csv'],
     },
     {
       id: 'office_online',
       name: 'Microsoft 365 Online',
       mode: 'online',
       installed: true,
-      recommended: isWordDoc || isSlides,
-      description: 'Word & PowerPoint on the web',
+      recommended: isWordDoc || isSlides || isSheet,
+      description: 'Word, PowerPoint & Excel on the web',
       url: 'https://www.office.com/',
       formats: ['docx', 'pptx', 'xlsx', 'pdf'],
     },
@@ -220,6 +290,7 @@ export function VisualPreviewer({
   const [openMenuOpen, setOpenMenuOpen] = useState(false)
   const [openTargets, setOpenTargets] = useState<OpenTargetItem[] | null>(null)
   const [launchingAppId, setLaunchingAppId] = useState<string | null>(null)
+  const [launchingLabel, setLaunchingLabel] = useState<string | null>(null)
   const [launchFeedback, setLaunchFeedback] = useState<LaunchFeedback | null>(null)
 
   const leftPaneRef = useRef<HTMLDivElement | null>(null)
@@ -294,6 +365,19 @@ export function VisualPreviewer({
   const origUrl = resolveApiUrl(originalPages[safePageIdx])
   const convUrl = resolveApiUrl(convertedPages[safePageIdx])
 
+  // Keyboard ArrowLeft / ArrowRight page stepping
+  useEffect(() => {
+    if (totalPages <= 1) return
+    const handleNavKeys = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (e.key === 'ArrowLeft') setPageIdx((p) => Math.max(0, p - 1))
+      if (e.key === 'ArrowRight') setPageIdx((p) => Math.min(totalPages - 1, p + 1))
+    }
+    window.addEventListener('keydown', handleNavKeys)
+    return () => window.removeEventListener('keydown', handleNavKeys)
+  }, [totalPages])
+
   const handleSyncScroll = useCallback(
     (source: 'left' | 'right') => {
       if (!syncScroll || isSyncingRef.current) return
@@ -327,13 +411,15 @@ export function VisualPreviewer({
     setSliderPos(Math.max(2, Math.min(98, pct)))
   }
 
-  const handleSelectOpenTarget = async (item: OpenTargetItem) => {
-    if (item.mode === 'offline' && !item.installed) return
+  const handleSelectOpenTarget = async (item: OpenTargetItem, forceDefault = false) => {
     setLaunchingAppId(item.id)
+    setLaunchingLabel(
+      `Preparing ${totalPages} ${totalPages === 1 ? 'page' : 'pages'} for ${item.name}...`,
+    )
     setLaunchFeedback(null)
 
     try {
-      const res = await openJobInApp(job.job_id, item.id)
+      const res = await openJobInApp(job.job_id, item.id, forceDefault)
       setOpenMenuOpen(false)
 
       if (res.mode === 'online' && res.url) {
@@ -345,16 +431,31 @@ export function VisualPreviewer({
             `Opened ${item.name} in a new tab. Drag or upload your file from Downloads into the editor.`,
           savedPath: res.saved_path,
           url: res.url,
+          downloadUrl: res.download_url,
+          exportExt: res.export_ext,
+          pageCount: res.page_count,
+        })
+      } else if (res.not_installed || res.launch_failed || !res.launched) {
+        setLaunchFeedback({
+          kind: 'fallback',
+          text:
+            res.message ||
+            `${item.name} was not detected on this device. Your multi-page file is ready below.`,
+          savedPath: res.saved_path || res.path,
+          downloadUrl: res.download_url,
+          exportExt: res.export_ext,
+          pageCount: res.page_count,
+          failedAppId: item.id,
+          failedAppName: item.name,
         })
       } else {
-        const extraHint =
-          item.id === 'coreldraw'
-            ? ' Press Ctrl+U (Ungroup All) inside CorelDRAW to edit individual elements.'
-            : ''
         setLaunchFeedback({
           kind: 'success',
-          text: (res.message || `Launched in ${item.name}.`) + extraHint,
+          text: res.message || `Launched in ${res.app_name || item.name}.`,
           savedPath: res.saved_path || res.path,
+          downloadUrl: res.download_url,
+          exportExt: res.export_ext,
+          pageCount: res.page_count,
         })
       }
     } catch (err) {
@@ -374,6 +475,7 @@ export function VisualPreviewer({
       }
     } finally {
       setLaunchingAppId(null)
+      setLaunchingLabel(null)
     }
   }
 
@@ -407,12 +509,16 @@ export function VisualPreviewer({
             </div>
           )}
 
-          {/* Elapsed Time */}
+          {/* Elapsed Time & 1:1 Multi-Page Integrity Pill */}
           <div className="text-xs text-dm-secondary">
             Elapsed:{' '}
             <span className="font-mono-metric font-medium text-dm-text">
               {formatDurationMs(job.elapsed_ms)}
             </span>
+          </div>
+          <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-dm-canvas border border-dm-border text-dm-text">
+            <span className="font-mono-metric">{totalPages}</span>
+            <span>{totalPages === 1 ? 'Page • 1:1 Layout' : 'Pages • 1:1 Mapped'}</span>
           </div>
 
           {/* Warnings Tooltip / Popover */}
@@ -472,7 +578,9 @@ export function VisualPreviewer({
               ) : (
                 <ExternalLink className="w-3.5 h-3.5" />
               )}
-              <span>{launchingAppId ? 'Opening...' : 'Open / Edit In'}</span>
+              <span>
+                {launchingAppId ? launchingLabel || 'Preparing...' : 'Open / Edit In'}
+              </span>
               <ChevronDown
                 className={`w-3.5 h-3.5 transition-transform ${openMenuOpen ? 'rotate-180' : ''}`}
               />
@@ -491,7 +599,7 @@ export function VisualPreviewer({
                   </div>
                   <div className="space-y-0.5">
                     {offlineTargets.map((item) => {
-                      const disabled = !item.installed || launchingAppId === item.id
+                      const disabled = launchingAppId === item.id
                       return (
                         <button
                           key={item.id}
@@ -499,15 +607,15 @@ export function VisualPreviewer({
                           role="menuitem"
                           disabled={disabled}
                           onClick={() => void handleSelectOpenTarget(item)}
-                          className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors ${
+                          className={`w-full text-left px-2.5 py-2 rounded-lg flex items-start justify-between gap-2 transition-colors cursor-pointer ${
                             item.installed
-                              ? 'hover:bg-dm-tint/70 text-dm-text cursor-pointer'
-                              : 'opacity-50 text-dm-secondary cursor-not-allowed'
+                              ? 'hover:bg-dm-tint/70 text-dm-text'
+                              : 'hover:bg-dm-canvas/80 text-dm-secondary'
                           }`}
                         >
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="text-xs font-semibold">{item.name}</span>
+                              <span className="text-xs font-semibold text-dm-text">{item.name}</span>
                               {item.recommended && item.installed && (
                                 <span className="px-1.5 py-0.2 rounded-full text-[10px] font-medium bg-dm-tint text-dm-accent">
                                   Recommended
@@ -529,7 +637,7 @@ export function VisualPreviewer({
                               </span>
                             ) : (
                               <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-dm-canvas border border-dm-border text-dm-secondary">
-                                Not Installed
+                                Prepare Export
                               </span>
                             )}
                           </div>
@@ -598,26 +706,78 @@ export function VisualPreviewer({
         </div>
       </div>
 
-      {/* Launch Confirmation / Error Banner */}
+      {/* Non-blocking Export Progress Banner */}
+      {launchingLabel && (
+        <div className="px-4 py-2 border-b border-dm-border bg-dm-tint/60 text-xs text-dm-accent flex items-center gap-2 font-medium">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>{launchingLabel}</span>
+        </div>
+      )}
+
+      {/* Launch Confirmation / App Fallback Modal Banner */}
       {launchFeedback && (
         <div
-          className={`px-4 py-2.5 border-b border-dm-border flex items-start justify-between gap-3 text-xs ${
+          className={`px-4 py-2.5 border-b border-dm-border flex flex-wrap items-start justify-between gap-3 text-xs ${
             launchFeedback.kind === 'error'
               ? 'bg-dm-error/10 text-dm-error'
-              : 'bg-dm-success/10 text-dm-text'
+              : launchFeedback.kind === 'fallback'
+                ? 'bg-dm-warning/10 text-dm-text'
+                : 'bg-dm-success/10 text-dm-text'
           }`}
         >
-          <div className="flex items-start gap-2 min-w-0">
+          <div className="flex items-start gap-2 min-w-0 flex-1">
             <FolderCheck
               className={`w-4 h-4 shrink-0 mt-0.5 ${
-                launchFeedback.kind === 'error' ? 'text-dm-error' : 'text-dm-success'
+                launchFeedback.kind === 'error'
+                  ? 'text-dm-error'
+                  : launchFeedback.kind === 'fallback'
+                    ? 'text-dm-warning'
+                    : 'text-dm-success'
               }`}
             />
-            <div className="space-y-0.5 min-w-0">
+            <div className="space-y-1 min-w-0">
               <div className="font-medium">{launchFeedback.text}</div>
               {launchFeedback.savedPath && (
                 <div className="font-mono-metric text-[11px] text-dm-secondary break-all">
-                  Saved ready to upload/drop: {launchFeedback.savedPath}
+                  Multi-page file path: {launchFeedback.savedPath}
+                </div>
+              )}
+              {launchFeedback.kind === 'fallback' && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  {launchFeedback.downloadUrl && (
+                    <a
+                      href={resolveApiUrl(launchFeedback.downloadUrl)}
+                      download
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-dm-accent hover:bg-dm-accent-hover text-white text-[11px] font-semibold transition-colors"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>
+                        Download {launchFeedback.pageCount || 1}-Page .
+                        {(launchFeedback.exportExt || 'pdf').toUpperCase()}
+                      </span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleSelectOpenTarget(
+                        {
+                          id: launchFeedback.failedAppId || 'system_default',
+                          name: 'Default Windows App',
+                          mode: 'offline',
+                          installed: true,
+                          recommended: false,
+                          description: '',
+                          formats: ['*'],
+                        },
+                        true,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-dm-border bg-dm-card hover:bg-dm-canvas text-dm-text text-[11px] font-semibold cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Open with System Default App</span>
+                  </button>
                 </div>
               )}
             </div>
@@ -753,6 +913,32 @@ export function VisualPreviewer({
           </button>
         </div>
       </div>
+
+      {/* Multi-Page Quick Jump Strip */}
+      {totalPages > 1 && (
+        <div className="px-4 py-1.5 border-b border-dm-border bg-dm-subtle/60 flex items-center gap-1.5 overflow-x-auto">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-dm-secondary shrink-0 mr-1">
+            Pages:
+          </span>
+          {Array.from({ length: Math.min(totalPages, 24) }).map((_, i) => (
+            <button
+              key={i}
+              type="button"
+              onClick={() => setPageIdx(i)}
+              className={`px-2 py-0.5 rounded text-[11px] font-mono-metric shrink-0 transition-colors cursor-pointer ${
+                safePageIdx === i
+                  ? 'bg-dm-accent text-white font-semibold'
+                  : 'bg-dm-card border border-dm-border text-dm-secondary hover:text-dm-text'
+              }`}
+            >
+              Pg {i + 1}
+            </button>
+          ))}
+          {totalPages > 24 && (
+            <span className="text-[11px] text-dm-secondary shrink-0 px-1">+{totalPages - 24} more</span>
+          )}
+        </div>
+      )}
 
       {/* Preview Viewport */}
       {viewMode === 'side-by-side' ? (

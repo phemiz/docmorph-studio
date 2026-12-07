@@ -26,6 +26,7 @@ from app.config import (
 from app.converters.fidelity import compute_visual_fidelity, render_converted_previews
 from app.converters.forward import convert_to_pdf
 from app.converters.inspector import inspect_document
+from app.converters.open_in_export import prepare_open_in_export
 from app.converters.reverse import convert_doc_to_doc, convert_pdf_to_doc
 from app.models import (
     BatchConvertRequest,
@@ -40,6 +41,7 @@ from app.models import (
 from app.utils.fonts import get_system_font_list
 from app.utils.office import (
     get_engine_status,
+    get_offline_app_info,
     get_online_target,
     get_open_targets_for_ext,
     launch_offline_app,
@@ -310,9 +312,11 @@ def _create_job_record(req: ConvertRequest) -> str:
             "job_id": job_id,
             "file_id": req.file_id,
             "source_filename": meta["filename"],
+            "source_path": meta.get("path", ""),
             "source_ext": meta["ext"],
             "target_format": target,
             "mode": req.mode,
+            "options": req.options.model_dump(),
             "status": "queued",
             "stage": "parsing",
             "progress": 5,
@@ -499,13 +503,27 @@ def delete_history_item(job_id: str) -> Dict[str, Any]:
 
 class OpenInRequest(BaseModel):
     app_id: str
+    force_system_default: bool = False
 
 
-def _resolve_job_output_file(job_id: str) -> tuple[Path, str]:
+class ExtractPagesRequest(BaseModel):
+    page_range: str = ""
+
+
+def _resolve_job_output_file(job_id: str) -> tuple[Path, str, Optional[Path], ConversionOptions]:
     with _STATE_LOCK:
         job = _JOBS.get(job_id)
     out_path = Path(job["output_path"]) if job and job.get("output_path") else None
     out_name = job.get("output_filename") if job else None
+    src_path: Optional[Path] = None
+    if job and job.get("source_path") and Path(job["source_path"]).exists():
+        src_path = Path(job["source_path"])
+    elif job and job.get("file_id"):
+        try:
+            src_path = Path(_find_uploaded_file(job["file_id"])["path"])
+        except Exception:
+            src_path = None
+    opts = ConversionOptions(**job["options"]) if (job and isinstance(job.get("options"), dict)) else ConversionOptions()
     if not out_path or not out_path.exists():
         matches = list(OUTPUTS_DIR.glob(f"{job_id}_*"))
         if matches:
@@ -513,12 +531,12 @@ def _resolve_job_output_file(job_id: str) -> tuple[Path, str]:
             out_name = out_path.name[len(job_id) + 1 :]
     if not out_path or not out_path.exists():
         raise HTTPException(status_code=404, detail="Converted output file not found.")
-    return out_path, (out_name or out_path.name)
+    return out_path, (out_name or out_path.name), src_path, opts
 
 
 @router.get("/jobs/{job_id}/open-targets")
 def get_job_open_targets(job_id: str) -> Dict[str, Any]:
-    out_path, out_name = _resolve_job_output_file(job_id)
+    out_path, out_name, _, _ = _resolve_job_output_file(job_id)
     ext = Path(out_name or out_path.name).suffix.lower().lstrip(".")
     return {
         "ext": ext,
@@ -526,9 +544,19 @@ def get_job_open_targets(job_id: str) -> Dict[str, Any]:
     }
 
 
+@router.get("/jobs/{job_id}/open-in-download")
+def download_open_in_artifact(job_id: str, file: str):
+    safe_name = Path(file).name
+    target = (TEMP_DIR / "open" / job_id / safe_name).resolve()
+    base_dir = (TEMP_DIR / "open" / job_id).resolve()
+    if base_dir not in target.parents or not target.exists():
+        raise HTTPException(status_code=404, detail="Prepared export file not found.")
+    return FileResponse(path=str(target), filename=safe_name, media_type="application/octet-stream")
+
+
 @router.post("/jobs/{job_id}/open-in")
 def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
-    out_path, out_name = _resolve_job_output_file(job_id)
+    out_path, out_name, src_path, opts = _resolve_job_output_file(job_id)
     app_id = (req.app_id or "").strip().lower()
     if not app_id:
         raise HTTPException(status_code=400, detail="Missing 'app_id'.")
@@ -537,54 +565,169 @@ def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
     if online is not None:
         downloads_dir = Path.home() / "Downloads"
         downloads_dir.mkdir(parents=True, exist_ok=True)
-        dest = downloads_dir / out_name
+        # Prepare inside clean job temp folder first, then place non-colliding copy in Downloads
+        clean_dir = TEMP_DIR / "open" / job_id
+        _, _, dl_src, export_ext, page_count = prepare_open_in_export(
+            src_path=src_path,
+            out_path=out_path,
+            orig_filename=out_name,
+            app_id=app_id,
+            dest_dir=clean_dir,
+            options=opts,
+        )
+        dest = downloads_dir / dl_src.name
         if dest.exists():
-            stem = Path(out_name).stem
-            suffix = Path(out_name).suffix
+            stem = dl_src.stem
+            suffix = dl_src.suffix
             counter = 1
             while dest.exists():
                 dest = downloads_dir / f"{stem} ({counter}){suffix}"
                 counter += 1
-        shutil.copy2(str(out_path), str(dest))
+        shutil.copy2(str(dl_src), str(dest))
+        page_word = "page" if page_count == 1 else "pages"
         return {
             "launched": True,
+            "not_installed": False,
             "mode": "online",
+            "app_name": online["name"],
             "url": online["url"],
             "saved_path": str(dest),
-            "message": f"Saved '{dest.name}' to Downloads. Drag and drop or open it in {online['name']}.",
+            "download_url": f"/api/jobs/{job_id}/open-in-download?file={dl_src.name}",
+            "export_ext": export_ext,
+            "page_count": page_count,
+            "message": f"Saved {page_count}-{page_word} '{dest.name}' to Downloads. Drag and drop or upload it into {online['name']}.",
         }
 
-    clean_dir = TEMP_DIR / "open" / job_id
-    clean_dir.mkdir(parents=True, exist_ok=True)
-    clean_file = clean_dir / out_name
-    shutil.copy2(str(out_path), str(clean_file))
+    # Validate offline app_id before running export conversion
     try:
-        app_name = launch_offline_app(clean_file, app_id)
+        display_name, exe = get_offline_app_info(app_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    clean_dir = TEMP_DIR / "open" / job_id
+    launch_primary, all_files, dl_artifact, export_ext, page_count = prepare_open_in_export(
+        src_path=src_path,
+        out_path=out_path,
+        orig_filename=out_name,
+        app_id=app_id,
+        dest_dir=clean_dir,
+        options=opts,
+    )
+    download_url = f"/api/jobs/{job_id}/open-in-download?file={dl_artifact.name}"
+    page_word = "page" if page_count == 1 else "pages"
+
+    if req.force_system_default:
+        try:
+            launch_offline_app(launch_primary, "system_default")
+            return {
+                "launched": True,
+                "not_installed": False,
+                "mode": "offline",
+                "app_name": "Default Windows App",
+                "url": None,
+                "saved_path": str(launch_primary),
+                "download_url": download_url,
+                "export_ext": export_ext,
+                "page_count": page_count,
+                "message": f"Opened {page_count}-{page_word} '{dl_artifact.name}' using Default Windows App.",
+            }
+        except Exception as exc:
+            return {
+                "launched": False,
+                "not_installed": False,
+                "launch_failed": True,
+                "mode": "offline",
+                "app_name": "Default Windows App",
+                "url": None,
+                "saved_path": str(launch_primary),
+                "download_url": download_url,
+                "export_ext": export_ext,
+                "page_count": page_count,
+                "message": str(exc),
+            }
+
+    if exe is None:
+        return {
+            "launched": False,
+            "not_installed": True,
+            "mode": "offline",
+            "app_name": display_name,
+            "url": None,
+            "saved_path": str(launch_primary),
+            "download_url": download_url,
+            "export_ext": export_ext,
+            "page_count": page_count,
+            "message": f"{display_name} was not detected on this device. Your {page_count}-{page_word} .{export_ext.upper()} export is ready to download or open with your default app.",
+        }
+
+    try:
+        app_name = launch_offline_app(all_files if app_id == "paintnet" else launch_primary, app_id)
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "launched": False,
+            "not_installed": False,
+            "launch_failed": True,
+            "mode": "offline",
+            "app_name": display_name,
+            "url": None,
+            "saved_path": str(launch_primary),
+            "download_url": download_url,
+            "export_ext": export_ext,
+            "page_count": page_count,
+            "message": f"Prepared {page_count}-{page_word} '{dl_artifact.name}', but {display_name} failed to launch ({exc}).",
+        }
     return {
         "launched": True,
+        "not_installed": False,
         "mode": "offline",
+        "app_name": app_name,
         "url": None,
-        "saved_path": str(clean_file),
-        "message": f"Launched '{out_name}' in {app_name}.",
+        "saved_path": str(launch_primary),
+        "download_url": download_url,
+        "export_ext": export_ext,
+        "page_count": page_count,
+        "message": f"Launched {page_count}-{page_word} '{dl_artifact.name}' in {app_name}.",
     }
 
 
 @router.post("/jobs/{job_id}/open-in-coreldraw")
 def open_job_in_coreldraw(job_id: str) -> Dict[str, Any]:
-    out_path, out_name = _resolve_job_output_file(job_id)
+    out_path, out_name, src_path, opts = _resolve_job_output_file(job_id)
     clean_dir = TEMP_DIR / "open" / job_id
-    clean_dir.mkdir(parents=True, exist_ok=True)
-    clean_file = clean_dir / out_name
-    shutil.copy2(str(out_path), str(clean_file))
+    launch_primary, _, _, _, page_count = prepare_open_in_export(
+        src_path=src_path,
+        out_path=out_path,
+        orig_filename=out_name,
+        app_id="coreldraw",
+        dest_dir=clean_dir,
+        options=opts,
+    )
     try:
-        open_in_coreldraw(clean_file)
+        open_in_coreldraw(launch_primary)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"launched": True, "path": str(clean_file)}
+    return {"launched": True, "path": str(launch_primary), "page_count": page_count}
+
+
+@router.post("/files/{file_id}/extract-pages")
+def extract_pages_pdf(file_id: str, req: ExtractPagesRequest):
+    from app.converters.open_in_export import _ensure_pdf14_mediabox_cropbox
+    meta = _find_uploaded_file(file_id)
+    src_path = Path(meta["path"])
+    src_ext = meta["ext"].lower().lstrip(".")
+    stem = Path(meta["filename"]).stem
+
+    out_dir = TEMP_DIR / "extract" / file_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bridge_pdf = out_dir / f"{stem}_bridge.pdf"
+    if src_ext == "pdf":
+        shutil.copy2(str(src_path), str(bridge_pdf))
+    else:
+        convert_to_pdf(src_path, bridge_pdf, options=ConversionOptions(preserve_background=True))
+
+    final_pdf = out_dir / f"{stem}_extracted.pdf"
+    _ensure_pdf14_mediabox_cropbox(bridge_pdf, final_pdf, page_range=req.page_range)
+    return FileResponse(path=str(final_pdf), filename=f"{stem}_pages.pdf", media_type="application/pdf")
 
 
 @router.get("/files/{file_id}/preview/{kind}/{page}")

@@ -52,6 +52,11 @@ export interface InspectResponse {
   preview_pages: string[]
 }
 
+export interface TextReplacementItem {
+  find: string
+  replace: string
+}
+
 export interface ConversionOptions {
   preserve_background: boolean
   embed_fonts: boolean
@@ -61,6 +66,8 @@ export interface ConversionOptions {
   dpi: ImageDpi
   text_theme: PdfTextTheme
   font_overrides: Record<string, string>
+  color_overrides?: Record<string, string>
+  text_replacements?: TextReplacementItem[]
 }
 
 export interface ConvertRequest {
@@ -164,9 +171,15 @@ export interface OpenTargetsResponse {
 
 export interface OpenInAppResponse {
   launched: boolean
+  not_installed?: boolean
+  launch_failed?: boolean
+  app_name?: string
   mode?: string
   url?: string | null
   saved_path?: string | null
+  download_url?: string | null
+  export_ext?: string
+  page_count?: number
   path?: string | null
   message?: string | null
 }

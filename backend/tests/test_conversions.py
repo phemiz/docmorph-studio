@@ -878,3 +878,288 @@ def test_open_targets_and_open_in_endpoints(tmp_path: Path, monkeypatch):
         assert launched_calls and launched_calls[0][1] == "word"
     finally:
         client.delete(f"/api/history/{job_id}")
+
+
+def test_multipage_3page_mixed_orientation_open_in_corel_word_pptx_photoshop(tmp_path: Path, monkeypatch):
+    """
+    Verify 1:1 multi-page preservation across all target editing platforms using a 3-page document
+    containing text, vector shapes, embedded images, and mixed Portrait/Landscape orientations.
+    """
+    import io
+    import zipfile
+    import fitz
+    from PIL import Image, ImageDraw
+    from pptx import Presentation
+    from app.utils.office import word_convert
+
+    # Create crisp embedded PNG graphic
+    emb_img = Image.new("RGB", (180, 90), (16, 128, 92))
+    draw = ImageDraw.Draw(emb_img)
+    draw.ellipse([(20, 15), (160, 75)], fill=(250, 204, 21))
+    emb_buf = io.BytesIO()
+    emb_img.save(emb_buf, format="PNG")
+    emb_bytes = emb_buf.getvalue()
+
+    src_pdf = tmp_path / "three_page_mixed.pdf"
+    pdf_doc = fitz.open()
+    specs = [
+        (595.0, 842.0, "Page One Portrait Header", "First page vector body content.", (0.11, 0.31, 0.85)),
+        (842.0, 595.0, "Page Two Landscape Header", "Wide landscape diagram page content.", (0.05, 0.58, 0.53)),
+        (595.0, 842.0, "Page Three Closing Header", "Final portrait closing page content.", (0.72, 0.16, 0.16)),
+    ]
+    for pw, ph, title, body, col in specs:
+        p = pdf_doc.new_page(width=pw, height=ph)
+        p.draw_rect(fitz.Rect(36, 36, pw - 36, 86), color=col, fill=col)
+        p.insert_text(fitz.Point(52, 68), title, fontsize=20, fontname="helv", color=(1, 1, 1))
+        p.insert_text(fitz.Point(52, 130), body, fontsize=12, fontname="helv", color=(0.1, 0.1, 0.1))
+        p.draw_rect(fitz.Rect(52, 160, 240, 230), color=col, fill=(0.94, 0.96, 1.0), width=1.5)
+        p.insert_image(fitz.Rect(270, 160, 450, 250), stream=emb_bytes)
+    pdf_doc.save(str(src_pdf))
+    pdf_doc.close()
+
+    client = TestClient(app)
+    with open(src_pdf, "rb") as f:
+        r_insp = client.post("/api/inspect", files={"file": ("three_page_mixed.pdf", f, "application/pdf")})
+    assert r_insp.status_code == 200
+    insp = r_insp.json()
+    assert insp["page_count"] == 3
+    file_id = insp["file_id"]
+
+    # Default ConvertRequest mode must be "flow" (Editable Flow)
+    r_conv = client.post("/api/convert", json={
+        "file_id": file_id,
+        "target_format": "svg",
+        "options": {"preserve_background": True},
+    })
+    assert r_conv.status_code == 200
+    job_id = r_conv.json()["job_id"]
+
+    rj = {}
+    for _ in range(80):
+        rj = client.get(f"/api/jobs/{job_id}").json()
+        if rj["status"] in ("done", "error"):
+            break
+        time.sleep(0.15)
+    assert rj["status"] == "done"
+    assert rj["mode"] == "flow"
+
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    launched = []
+    monkeypatch.setattr(
+        "app.api.routes.get_offline_app_info",
+        lambda aid: (aid.title(), f"C:\\Mock\\{aid}.exe") if aid != "illustrator" else ("Adobe Illustrator", None),
+    )
+    monkeypatch.setattr(
+        "app.api.routes.launch_offline_app",
+        lambda fp, aid: launched.append((fp, aid)) or aid.title(),
+    )
+
+    try:
+        # 1. CorelDRAW -> 3-page Vector PDF with exact MediaBox/CropBox & mixed orientations
+        r_corel = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "coreldraw"})
+        assert r_corel.status_code == 200
+        d_corel = r_corel.json()
+        assert d_corel["launched"] is True
+        assert d_corel["export_ext"] == "pdf"
+        assert d_corel["page_count"] == 3
+        corel_pdf = Path(d_corel["saved_path"])
+        assert corel_pdf.name.endswith("_edit.pdf")
+        cdoc = fitz.open(str(corel_pdf))
+        try:
+            assert len(cdoc) == 3
+            assert cdoc[0].rect.width < cdoc[0].rect.height  # Portrait
+            assert cdoc[1].rect.width > cdoc[1].rect.height  # Landscape
+            assert cdoc[2].rect.width < cdoc[2].rect.height  # Portrait
+            for idx, expected_hdr in enumerate(["Page One Portrait Header", "Page Two Landscape Header", "Page Three Closing Header"]):
+                assert cdoc[idx].mediabox == cdoc[idx].cropbox
+                assert expected_hdr in cdoc[idx].get_text("text")
+        finally:
+            cdoc.close()
+
+        # 2. Uninstalled App Fallback (Illustrator not installed) -> graceful fallback + working download_url
+        r_ill = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "illustrator"})
+        assert r_ill.status_code == 200
+        d_ill = r_ill.json()
+        assert d_ill["launched"] is False
+        assert d_ill["not_installed"] is True
+        assert d_ill["page_count"] == 3
+        r_dl = client.get(d_ill["download_url"])
+        assert r_dl.status_code == 200
+        dl_doc = fitz.open(stream=r_dl.content, filetype="pdf")
+        assert len(dl_doc) == 3
+        dl_doc.close()
+
+        # 3. Microsoft Word -> 3-page DOCX with explicit boundaries, mixed section geometry & NO blank 4th page
+        r_word = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "word"})
+        assert r_word.status_code == 200
+        d_word = r_word.json()
+        assert d_word["launched"] is True
+        assert d_word["export_ext"] == "docx"
+        assert d_word["page_count"] == 3
+        word_docx = Path(d_word["saved_path"])
+        word_rendered_pdf = tmp_path / "word_3page_rendered.pdf"
+        word_convert(word_docx, word_rendered_pdf, "pdf")
+        wdoc = fitz.open(str(word_rendered_pdf))
+        try:
+            assert len(wdoc) == 3, f"Expected strictly 3 pages (no trailing blank 4th page), got {len(wdoc)}"
+            assert "Page One" in wdoc[0].get_text("text")
+            assert "Page Two" in wdoc[1].get_text("text")
+            assert "Page Three" in wdoc[2].get_text("text")
+            assert wdoc[1].rect.width > wdoc[1].rect.height
+        finally:
+            wdoc.close()
+
+        # 4. PowerPoint & Google Slides -> 3-slide PPTX
+        r_ppt = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "powerpoint"})
+        assert r_ppt.status_code == 200
+        d_ppt = r_ppt.json()
+        assert d_ppt["export_ext"] == "pptx"
+        assert d_ppt["page_count"] == 3
+        prs = Presentation(str(d_ppt["saved_path"]))
+        assert len(prs.slides) == 3
+
+        # 5. Photoshop (multi-page PDF) & Paint.NET (300 DPI PNG bundle)
+        r_ps = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "photoshop"})
+        assert r_ps.status_code == 200
+        assert r_ps.json()["export_ext"] == "pdf"
+        assert r_ps.json()["page_count"] == 3
+
+        r_pnet = client.post(f"/api/jobs/{job_id}/open-in", json={"app_id": "paintnet"})
+        assert r_pnet.status_code == 200
+        d_pnet = r_pnet.json()
+        assert d_pnet["page_count"] == 3
+        assert d_pnet["export_ext"] == "zip"
+        r_zip = client.get(d_pnet["download_url"])
+        assert r_zip.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(r_zip.content)) as zf:
+            names = sorted(zf.namelist())
+            assert len(names) == 3 and all(n.endswith(".png") for n in names)
+
+        # 6. Live Page Extractor endpoint (/api/files/{id}/extract-pages)
+        r_ext = client.post(f"/api/files/{file_id}/extract-pages", json={"page_range": "2-3"})
+        assert r_ext.status_code == 200
+        ext_doc = fitz.open(stream=r_ext.content, filetype="pdf")
+        assert len(ext_doc) == 2
+        ext_doc.close()
+    finally:
+        client.delete(f"/api/history/{job_id}")
+
+
+def test_single_page_all_platforms_and_live_pro_features(tmp_path: Path, monkeypatch):
+    """Verify strictly 1-page preservation across offline/online platforms plus live color & find/replace overrides."""
+    import fitz
+    import openpyxl
+    from pptx import Presentation
+    from app.utils.office import word_convert
+
+    # A. 1-page PDF with placeholder & custom color -> test CorelDRAW, Word, PPTX, Photoshop, Paint.NET, Google Docs, Google Slides
+    one_pdf = tmp_path / "single_offer.pdf"
+    d = fitz.open()
+    p = d.new_page(width=595, height=842)
+    p.insert_text(fitz.Point(60, 100), "OFFER LETTER FOR [CANDIDATE]", fontsize=18, fontname="helv", color=(0.75, 0.0, 0.0))
+    d.save(str(one_pdf))
+    d.close()
+
+    client = TestClient(app)
+    with open(one_pdf, "rb") as f:
+        r_i = client.post("/api/inspect", files={"file": ("single_offer.pdf", f, "application/pdf")})
+    assert r_i.status_code == 200
+    fid = r_i.json()["file_id"]
+
+    r_c = client.post("/api/convert", json={
+        "file_id": fid,
+        "target_format": "docx",
+        "options": {
+            "preserve_background": True,
+            "color_overrides": {"#BF0000": "#1D4ED8"},
+            "text_replacements": [{"find": "[CANDIDATE]", "replace": "Amina Bello"}],
+        },
+    })
+    assert r_c.status_code == 200
+    jid = r_c.json()["job_id"]
+
+    rj = {}
+    for _ in range(60):
+        rj = client.get(f"/api/jobs/{jid}").json()
+        if rj["status"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert rj["status"] == "done"
+
+    fake_home = tmp_path / "home1"
+    fake_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr("app.api.routes.get_offline_app_info", lambda aid: (aid.title(), f"C:\\Mock\\{aid}.exe"))
+    monkeypatch.setattr("app.api.routes.launch_offline_app", lambda fp, aid: aid.title())
+
+    try:
+        # Verify live text replacement + color override applied inside DOCX
+        from docx import Document
+        docx_bytes = client.get(f"/api/jobs/{jid}/download").content
+        docx_chk = tmp_path / "chk.docx"
+        docx_chk.write_bytes(docx_bytes)
+        dobj = Document(str(docx_chk))
+        all_txt = "\n".join(para.text for para in dobj.paragraphs)
+        assert "Amina Bello" in all_txt and "[CANDIDATE]" not in all_txt
+        assert any(r.font.color and r.font.color.rgb and str(r.font.color.rgb) == "1D4ED8" for para in dobj.paragraphs for r in para.runs)
+
+        # Strictly 1 page across CorelDRAW PDF, Word (rendered), PowerPoint PPTX, Paint.NET PNG, Google Docs/Slides
+        rc_corel = client.post(f"/api/jobs/{jid}/open-in", json={"app_id": "coreldraw"}).json()
+        assert rc_corel["page_count"] == 1
+        cdoc = fitz.open(str(rc_corel["saved_path"]))
+        assert len(cdoc) == 1
+        cdoc.close()
+
+        rc_word = client.post(f"/api/jobs/{jid}/open-in", json={"app_id": "word"}).json()
+        assert rc_word["page_count"] == 1
+        wpdf = tmp_path / "one_word.pdf"
+        word_convert(Path(rc_word["saved_path"]), wpdf, "pdf")
+        wp = fitz.open(str(wpdf))
+        assert len(wp) == 1
+        wp.close()
+
+        rc_ppt = client.post(f"/api/jobs/{jid}/open-in", json={"app_id": "powerpoint"}).json()
+        assert rc_ppt["page_count"] == 1
+        assert len(Presentation(str(rc_ppt["saved_path"])).slides) == 1
+
+        rc_pnet = client.post(f"/api/jobs/{jid}/open-in", json={"app_id": "paintnet"}).json()
+        assert rc_pnet["page_count"] == 1
+        assert rc_pnet["export_ext"] == "png"
+
+        for online_id in ("vectorpea", "photopea", "google_docs", "google_slides", "canva"):
+            ron = client.post(f"/api/jobs/{jid}/open-in", json={"app_id": online_id}).json()
+            assert ron["launched"] is True and ron["page_count"] == 1
+    finally:
+        client.delete(f"/api/history/{jid}")
+
+    # B. Spreadsheet (.xlsx) 1-page verification -> Google Sheets / Office Online / CorelDRAW PDF
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Budget"
+    ws.append(["Item", "Cost"])
+    ws.append(["Design Suite", 199])
+    xlsx_path = tmp_path / "budget.xlsx"
+    wb.save(str(xlsx_path))
+
+    with open(xlsx_path, "rb") as f:
+        r_x = client.post("/api/inspect", files={"file": ("budget.xlsx", f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")})
+    assert r_x.status_code == 200
+    xfid = r_x.json()["file_id"]
+    rc_x = client.post("/api/convert", json={"file_id": xfid, "target_format": "pdf"})
+    assert rc_x.status_code == 200
+    xjid = rc_x.json()["job_id"]
+    for _ in range(60):
+        rxj = client.get(f"/api/jobs/{xjid}").json()
+        if rxj["status"] in ("done", "error"):
+            break
+        time.sleep(0.1)
+    assert rxj["status"] == "done"
+    try:
+        r_gs = client.post(f"/api/jobs/{xjid}/open-in", json={"app_id": "google_sheets"}).json()
+        assert r_gs["launched"] is True and r_gs["page_count"] == 1
+        r_xc = client.post(f"/api/jobs/{xjid}/open-in", json={"app_id": "coreldraw"}).json()
+        assert r_xc["page_count"] == 1
+    finally:
+        client.delete(f"/api/history/{xjid}")

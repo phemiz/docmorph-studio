@@ -117,13 +117,41 @@ export function fetchOpenTargets(jobId: string): Promise<OpenTargetsResponse> {
   )
 }
 
-export function openJobInApp(jobId: string, appId: string): Promise<OpenInAppResponse> {
+export function openJobInApp(
+  jobId: string,
+  appId: string,
+  forceSystemDefault = false,
+): Promise<OpenInAppResponse> {
   return requestJson<OpenInAppResponse>(
     `/api/jobs/${encodeURIComponent(jobId)}/open-in`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: appId }),
+      body: JSON.stringify({ app_id: appId, force_system_default: forceSystemDefault }),
     },
   )
+}
+
+export async function downloadExtractedPagesPdf(
+  fileId: string,
+  pageRange: string,
+  filenameHint = 'extracted_pages.pdf',
+): Promise<void> {
+  const response = await fetch(`/api/files/${encodeURIComponent(fileId)}/extract-pages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ page_range: pageRange }),
+  })
+  if (!response.ok) {
+    throw new ApiError(`Failed to extract pages (${response.status})`, response.status)
+  }
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filenameHint
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
 }

@@ -439,13 +439,67 @@ def find_gimp_exe() -> Optional[str]:
     )
 
 
+def find_illustrator_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["Illustrator.exe"],
+        [
+            r"C:\Program Files\Adobe\Adobe Illustrator*\Support Files\Contents\Windows\Illustrator.exe",
+            r"C:\Program Files\Adobe\Adobe Illustrator*\Illustrator.exe",
+        ],
+    )
+
+
+def find_affinity_designer_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["Designer.exe"],
+        [
+            r"C:\Program Files\Affinity\Designer 2\Designer.exe",
+            r"C:\Program Files\Affinity\Designer\Designer.exe",
+            r"%LOCALAPPDATA%\Microsoft\WindowsApps\AffinityDesigner2.exe",
+        ],
+    )
+
+
+def find_wps_writer_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["wps.exe"],
+        [
+            r"%LOCALAPPDATA%\Kingsoft\WPS Office\*\office6\wps.exe",
+            r"C:\Program Files\Kingsoft\WPS Office\*\office6\wps.exe",
+            r"C:\Program Files (x86)\Kingsoft\WPS Office\*\office6\wps.exe",
+        ],
+    )
+
+
+def find_paintnet_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["paintdotnet.exe", "PaintDotNet.exe"],
+        [
+            r"C:\Program Files\paint.net\paintdotnet.exe",
+            r"C:\Program Files\Paint.NET\PaintDotNet.exe",
+        ],
+    )
+
+
+def find_excel_exe() -> Optional[str]:
+    return _find_windows_app_exe(
+        ["EXCEL.EXE"],
+        [
+            r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\root\Office16\EXCEL.EXE",
+            r"C:\Program Files\Microsoft Office\Office*\EXCEL.EXE",
+            r"C:\Program Files (x86)\Microsoft Office\Office*\EXCEL.EXE",
+        ],
+    )
+
+
 _ONLINE_TARGETS: List[Dict[str, Any]] = [
     {
         "id": "vectorpea",
         "name": "Vectorpea",
         "mode": "online",
         "installed": True,
-        "description": "Free in-browser vector editor for SVG, PDF, AI, and CDR files",
+        "description": "Online vector editor — opens multi-page vector PDF / SVG / CDR layers",
         "url": "https://www.vectorpea.com/",
         "formats": ["svg", "pdf", "cdr", "ai", "eps"],
     },
@@ -454,7 +508,7 @@ _ONLINE_TARGETS: List[Dict[str, Any]] = [
         "name": "Photopea",
         "mode": "online",
         "installed": True,
-        "description": "In-browser PSD, SVG, PDF, and raster layer editor",
+        "description": "Online layered PSD / multi-page PDF / SVG / image editor",
         "url": "https://www.photopea.com/",
         "formats": ["psd", "psb", "svg", "pdf", "jpg", "jpeg", "png", "webp"],
     },
@@ -472,7 +526,7 @@ _ONLINE_TARGETS: List[Dict[str, Any]] = [
         "name": "Canva",
         "mode": "online",
         "installed": True,
-        "description": "Import PDF, SVG, PPTX, or DOCX designs into Canva",
+        "description": "Import multi-page PDF, PPTX, DOCX, or SVG designs into Canva",
         "url": "https://www.canva.com/",
         "formats": ["pdf", "svg", "pptx", "docx", "jpg", "jpeg", "png"],
     },
@@ -481,7 +535,7 @@ _ONLINE_TARGETS: List[Dict[str, Any]] = [
         "name": "Figma",
         "mode": "online",
         "installed": True,
-        "description": "Paste or import crisp SVG vectors and PDF frames",
+        "description": "Import multi-page PDF frames or SVG vectors into Figma",
         "url": "https://www.figma.com/",
         "formats": ["svg", "pdf", "jpg", "jpeg", "png"],
     },
@@ -490,7 +544,7 @@ _ONLINE_TARGETS: List[Dict[str, Any]] = [
         "name": "Google Docs",
         "mode": "online",
         "installed": True,
-        "description": "Edit DOCX, ODT, RTF, HTML, or TXT online in Google Docs",
+        "description": "Edit structured multi-page DOCX online in Google Docs",
         "url": "https://docs.google.com/document/",
         "formats": ["docx", "doc", "odt", "rtf", "txt", "html", "pdf"],
     },
@@ -499,16 +553,25 @@ _ONLINE_TARGETS: List[Dict[str, Any]] = [
         "name": "Google Slides",
         "mode": "online",
         "installed": True,
-        "description": "Edit PPTX, PPT, PPSX, or ODP presentations in Google Slides",
+        "description": "Edit multi-slide PPTX presentations online in Google Slides",
         "url": "https://docs.google.com/presentation/",
         "formats": ["pptx", "ppt", "ppsx", "odp", "pdf"],
+    },
+    {
+        "id": "google_sheets",
+        "name": "Google Sheets",
+        "mode": "online",
+        "installed": True,
+        "description": "Open spreadsheets and tables online in Google Sheets",
+        "url": "https://docs.google.com/spreadsheets/",
+        "formats": ["xlsx", "csv"],
     },
     {
         "id": "office_online",
         "name": "Microsoft 365 Online",
         "mode": "online",
         "installed": True,
-        "description": "Open Word, PowerPoint, or PDF files in Microsoft 365 web",
+        "description": "Open multi-page Word, PowerPoint, or Excel documents on the web",
         "url": "https://www.office.com/",
         "formats": ["docx", "pptx", "xlsx", "pdf"],
     },
@@ -523,56 +586,98 @@ def get_open_targets_for_ext(ext: str) -> List[Dict[str, Any]]:
             "id": "coreldraw",
             "name": "CorelDRAW",
             "exe": find_coreldraw_exe(),
-            "description": "Edit ungrouped SVG vectors, CDR, PSD, and PDF layouts",
-            "formats": ["svg", "cdr", "cdt", "cmx", "pdf", "psd", "eps", "ai", "jpg", "png"],
+            "description": "Exports 1:1 multi-page vector PDF (separate Page tabs & live text)",
+            "formats": ["svg", "cdr", "cdt", "cmx", "pdf", "psd", "eps", "ai", "docx", "pptx", "jpg", "png"],
         },
         {
-            "id": "photoshop",
-            "name": "Adobe Photoshop",
-            "exe": find_photoshop_exe(),
-            "description": "Edit layered PSD/PSB files, raster images, and PDFs",
-            "formats": ["psd", "psb", "jpg", "jpeg", "png", "tif", "tiff", "pdf", "svg"],
+            "id": "illustrator",
+            "name": "Adobe Illustrator",
+            "exe": find_illustrator_exe(),
+            "description": "Exports 1:1 multi-artboard vector PDF with editable paths & fonts",
+            "formats": ["svg", "pdf", "cdr", "eps", "ai", "psd"],
         },
         {
-            "id": "word",
-            "name": "Microsoft Word",
-            "exe": find_word_exe(),
-            "description": "Open DOCX, RTF, ODT, HTML, or PDF in Microsoft Word",
-            "formats": ["docx", "doc", "rtf", "odt", "html", "txt", "pdf"],
-        },
-        {
-            "id": "powerpoint",
-            "name": "Microsoft PowerPoint",
-            "exe": find_powerpoint_exe(),
-            "description": "Open PPTX, PPT, PPSX, or ODP slide decks",
-            "formats": ["pptx", "ppt", "ppsx", "odp", "pdf"],
-        },
-        {
-            "id": "libreoffice",
-            "name": "LibreOffice",
-            "exe": find_libreoffice_exe(),
-            "description": "Open ODT, DOCX, RTF, PPTX, SVG, or PDF in LibreOffice",
-            "formats": ["odt", "docx", "doc", "rtf", "pptx", "ppt", "odp", "xlsx", "pdf", "svg", "html"],
+            "id": "affinity_designer",
+            "name": "Affinity Designer",
+            "exe": find_affinity_designer_exe(),
+            "description": "Exports 1:1 multi-page vector PDF with distinct artboards",
+            "formats": ["svg", "pdf", "psd", "eps", "ai"],
         },
         {
             "id": "inkscape",
             "name": "Inkscape",
             "exe": find_inkscape_exe(),
-            "description": "Open and edit SVG vectors and PDF graphics in Inkscape",
+            "description": "Exports multi-page vector PDF or crisp SVG layers",
             "formats": ["svg", "pdf", "cdr", "png"],
+        },
+        {
+            "id": "word",
+            "name": "Microsoft Word",
+            "exe": find_word_exe(),
+            "description": "Exports multi-page DOCX preserving page breaks & orientations",
+            "formats": ["docx", "doc", "rtf", "odt", "html", "txt", "pdf"],
+        },
+        {
+            "id": "libreoffice",
+            "name": "LibreOffice Writer",
+            "exe": find_libreoffice_exe(),
+            "description": "Exports multi-page DOCX with explicit section & page breaks",
+            "formats": ["odt", "docx", "doc", "rtf", "pdf", "html", "txt"],
+        },
+        {
+            "id": "wps_writer",
+            "name": "WPS Writer",
+            "exe": find_wps_writer_exe(),
+            "description": "Exports structured multi-page DOCX for WPS Office",
+            "formats": ["docx", "doc", "rtf", "odt", "pdf", "txt"],
+        },
+        {
+            "id": "powerpoint",
+            "name": "Microsoft PowerPoint",
+            "exe": find_powerpoint_exe(),
+            "description": "Exports multi-slide PPTX (1 original page -> 1 editable slide)",
+            "formats": ["pptx", "ppt", "ppsx", "odp", "pdf"],
+        },
+        {
+            "id": "libreoffice_impress",
+            "name": "LibreOffice Impress",
+            "exe": find_libreoffice_exe(),
+            "description": "Exports multi-slide PPTX mapping each page 1:1 to a slide",
+            "formats": ["pptx", "ppt", "ppsx", "odp", "pdf"],
+        },
+        {
+            "id": "excel",
+            "name": "Microsoft Excel",
+            "exe": find_excel_exe(),
+            "description": "Open spreadsheets cleanly in Microsoft Excel",
+            "formats": ["xlsx", "csv"],
+        },
+        {
+            "id": "photoshop",
+            "name": "Adobe Photoshop",
+            "exe": find_photoshop_exe(),
+            "description": "Exports multi-page PDF / PSD so every page opens as an artboard",
+            "formats": ["psd", "psb", "jpg", "jpeg", "png", "tif", "tiff", "pdf", "svg"],
         },
         {
             "id": "gimp",
             "name": "GIMP",
             "exe": find_gimp_exe(),
-            "description": "Edit PSD layers, raster images, PDFs, or SVGs in GIMP",
+            "description": "Exports multi-page PDF / layered raster for page-by-page editing",
             "formats": ["psd", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "pdf", "svg"],
+        },
+        {
+            "id": "paintnet",
+            "name": "Paint.NET",
+            "exe": find_paintnet_exe(),
+            "description": "Exports 300 DPI page-numbered PNG bundle (page_1.png, page_2.png...)",
+            "formats": ["png", "jpg", "jpeg", "bmp", "tif", "tiff", "pdf", "svg"],
         },
         {
             "id": "system_default",
             "name": "Default Windows App",
             "exe": "__os_startfile__",
-            "description": "Open with your system's default application for this file type",
+            "description": "Open converted file with your OS default handler",
             "formats": ["*"],
         },
     ]
@@ -623,32 +728,57 @@ def get_open_targets_for_ext(ext: str) -> List[Dict[str, Any]]:
     return targets
 
 
-def launch_offline_app(file_path: Path, app_id: str) -> str:
-    """Launch an installed offline desktop application with the target file. Returns app display name."""
-    finders = {
-        "coreldraw": ("CorelDRAW", find_coreldraw_exe),
-        "photoshop": ("Adobe Photoshop", find_photoshop_exe),
-        "word": ("Microsoft Word", find_word_exe),
-        "powerpoint": ("Microsoft PowerPoint", find_powerpoint_exe),
-        "libreoffice": ("LibreOffice", find_libreoffice_exe),
-        "inkscape": ("Inkscape", find_inkscape_exe),
-        "gimp": ("GIMP", find_gimp_exe),
-    }
+_OFFLINE_FINDERS = {
+    "coreldraw": ("CorelDRAW", find_coreldraw_exe),
+    "illustrator": ("Adobe Illustrator", find_illustrator_exe),
+    "affinity_designer": ("Affinity Designer", find_affinity_designer_exe),
+    "inkscape": ("Inkscape", find_inkscape_exe),
+    "word": ("Microsoft Word", find_word_exe),
+    "libreoffice": ("LibreOffice Writer", find_libreoffice_exe),
+    "wps_writer": ("WPS Writer", find_wps_writer_exe),
+    "powerpoint": ("Microsoft PowerPoint", find_powerpoint_exe),
+    "libreoffice_impress": ("LibreOffice Impress", find_libreoffice_exe),
+    "excel": ("Microsoft Excel", find_excel_exe),
+    "photoshop": ("Adobe Photoshop", find_photoshop_exe),
+    "gimp": ("GIMP", find_gimp_exe),
+    "paintnet": ("Paint.NET", find_paintnet_exe),
+    "system_default": ("Default Windows App", None),
+}
+
+
+def get_offline_app_info(app_id: str) -> Tuple[str, Optional[str]]:
+    """Return (display_name, exe_path_or_None) for an offline desktop app_id."""
+    if app_id not in _OFFLINE_FINDERS:
+        raise ValueError(f"Unknown desktop app_id: '{app_id}'")
+    display_name, finder = _OFFLINE_FINDERS[app_id]
+    if app_id == "system_default":
+        return display_name, "__os_startfile__"
+    return display_name, (finder() if finder else None)
+
+
+def launch_offline_app(file_path: Path | List[Path], app_id: str) -> str:
+    """Launch an installed offline desktop application with one or more target files. Returns app display name."""
+    paths = file_path if isinstance(file_path, list) else [file_path]
+    resolved_args = [str(p.resolve()) for p in paths]
+
     if app_id == "system_default":
         if os.name == "nt":
-            os.startfile(str(file_path.resolve()))  # type: ignore[attr-defined]
+            os.startfile(resolved_args[0])  # type: ignore[attr-defined]
         else:
-            subprocess.Popen(["xdg-open", str(file_path.resolve())])
+            subprocess.Popen(["xdg-open", resolved_args[0]])
         return "Default Windows App"
 
-    if app_id not in finders:
-        raise ValueError(f"Unknown desktop app_id: '{app_id}'")
-
-    display_name, finder = finders[app_id]
-    exe = finder()
+    display_name, exe = get_offline_app_info(app_id)
     if not exe:
         raise RuntimeError(f"{display_name} is not installed on this machine.")
-    subprocess.Popen([exe, str(file_path.resolve())])
+
+    extra_flags: List[str] = []
+    if app_id == "libreoffice":
+        extra_flags = ["--writer"]
+    elif app_id == "libreoffice_impress":
+        extra_flags = ["--impress"]
+
+    subprocess.Popen([exe, *extra_flags, *resolved_args])
     return display_name
 
 

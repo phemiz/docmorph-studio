@@ -61,7 +61,7 @@ export function App() {
   const [inspecting, setInspecting] = useState(false)
   const [inspectError, setInspectError] = useState<string | null>(null)
   const [targetFormat, setTargetFormat] = useState('pdf')
-  const [fidelityProfile, setFidelityProfile] = useState<FidelityProfile>('exact')
+  const [fidelityProfile, setFidelityProfile] = useState<FidelityProfile>('flow')
   const [converting, setConverting] = useState(false)
   const [activeJob, setActiveJob] = useState<JobStatusResponse | null>(null)
   const [convertError, setConvertError] = useState<string | null>(null)
@@ -168,8 +168,13 @@ export function App() {
       setInspect(res)
       const nextTarget = getDefaultTarget(res.ext, formats, res.recommended_targets)
       setTargetFormat(nextTarget)
-      setFidelityProfile(res.is_scanned ? 'ocr' : 'exact')
-      setOptions((prev) => ({ ...prev, font_overrides: {} }))
+      setFidelityProfile('flow')
+      setOptions((prev) => ({
+        ...prev,
+        font_overrides: {},
+        color_overrides: {},
+        text_replacements: [],
+      }))
     } catch (err) {
       setInspect(null)
       setInspectError(err instanceof Error ? err.message : 'Failed to inspect document')
@@ -184,7 +189,12 @@ export function App() {
     setActiveJob(null)
     setConverting(false)
     setConvertError(null)
-    setOptions((prev) => ({ ...prev, font_overrides: {} }))
+    setOptions((prev) => ({
+      ...prev,
+      font_overrides: {},
+      color_overrides: {},
+      text_replacements: [],
+    }))
   }
 
   const handleStartSingleConvert = async () => {
@@ -284,6 +294,8 @@ export function App() {
             setOptions({
               ...DEFAULT_CONVERSION_OPTIONS,
               font_overrides: {},
+              color_overrides: {},
+              text_replacements: [],
             })
           }
         />

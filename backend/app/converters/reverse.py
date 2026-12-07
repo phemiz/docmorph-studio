@@ -15,6 +15,8 @@ from PIL import Image
 
 from app.models import ConversionOptions
 from app.utils.fonts import (
+    apply_color_override,
+    apply_text_replacements,
     hex_to_rgb_tuple,
     int_color_to_hex,
     is_near_white,
@@ -371,17 +373,21 @@ def _extract_structured_pages(pdf_path: Path, options: ConversionOptions) -> Lis
                             font_resolved = resolve_font_name(raw_f, options.font_overrides)
                             if txt.strip() == "•" and "symbol" in raw_f.lower():
                                 font_resolved = resolve_font_name("Calibri", options.font_overrides)
+                            txt_sub = apply_text_replacements(txt, options.text_replacements)
+                            raw_col = int_color_to_hex(int(sp.get("color", 0)))
+                            out_col = apply_color_override(raw_col, options.color_overrides) or raw_col
+                            sp_bg_out = apply_color_override(sp_bg, options.color_overrides) if sp_bg else None
                             line_spans.append({
-                                "text": txt,
+                                "text": txt_sub,
                                 "font": font_resolved,
                                 "size": sz,
-                                "color": int_color_to_hex(int(sp.get("color", 0))),
+                                "color": out_col,
                                 "bold": bool(fl & (1 << 4)) or ("bold" in nstyles),
                                 "italic": bool(fl & (1 << 1)) or ("italic" in nstyles),
                                 "underline": ul,
                                 "strike": sk,
                                 "super": bool(fl & (1 << 0)),
-                                "bg": sp_bg,
+                                "bg": sp_bg_out,
                             })
                         if line_spans:
                             ltxt = "".join(s["text"] for s in line_spans).strip()
@@ -549,16 +555,44 @@ def _extract_structured_pages(pdf_path: Path, options: ConversionOptions) -> Lis
 # Builders from structured pages -> DOCX / HTML / ODT / RTF / PPTX / MD / TXT
 # ---------------------------------------------------------------------------
 
+def _cleanup_trailing_blank_docx_pages(doc) -> None:
+    """Remove trailing empty paragraphs (with or without stray page breaks) before final <w:sectPr>."""
+    from docx.oxml.ns import qn
+
+    body = doc.element.body
+    children = list(body)
+    # Iterate backwards right before the final w:sectPr so no blank trailing page is ever emitted
+    for child in reversed(children):
+        if child.tag.endswith("}sectPr"):
+            continue
+        if child.tag.endswith("}p"):
+            txt = "".join(child.itertext()).strip()
+            has_media = bool(child.xpath(".//*[local-name()='drawing' or local-name()='pict' or local-name()='object']"))
+            pPr = child.find(qn("w:pPr"))
+            has_sect = pPr is not None and pPr.find(qn("w:sectPr")) is not None
+            if not txt and not has_media and not has_sect:
+                try:
+                    body.remove(child)
+                except ValueError:
+                    pass
+                continue
+        break
+
+
 def _build_docx_from_structured(pages_data: List[Dict[str, Any]], output_path: Path, options: ConversionOptions) -> None:
     from docx import Document
+    from docx.enum.section import WD_ORIENT, WD_SECTION
     from docx.shared import Inches, Pt
 
     doc = Document()
-    # Set page dimensions & margins to match source PDF geometry
+    # Configure Section 0 page dimensions, orientation & margins from first source page
     if pages_data:
+        w0 = float(pages_data[0]["width"])
+        h0 = float(pages_data[0]["height"])
         sec = doc.sections[0]
-        sec.page_width = Pt(pages_data[0]["width"])
-        sec.page_height = Pt(pages_data[0]["height"])
+        sec.orientation = WD_ORIENT.LANDSCAPE if w0 > h0 else WD_ORIENT.PORTRAIT
+        sec.page_width = Pt(w0)
+        sec.page_height = Pt(h0)
         m = pages_data[0].get("margins") or {}
         sec.top_margin = Pt(m.get("top", 36.0))
         sec.bottom_margin = Pt(m.get("bottom", 36.0))
@@ -568,18 +602,42 @@ def _build_docx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
         if options.preserve_background:
             for pdata in pages_data:
                 if pdata["page_bg"]:
-                    _set_docx_page_background(doc, pdata["page_bg"])
+                    bg_c = apply_color_override(pdata["page_bg"], options.color_overrides) or pdata["page_bg"]
+                    _set_docx_page_background(doc, bg_c)
                     break
 
+    prev_w = float(pages_data[0]["width"]) if pages_data else 595.0
+    prev_h = float(pages_data[0]["height"]) if pages_data else 842.0
+
     for p_idx, pdata in enumerate(pages_data):
-        need_page_break = (p_idx > 0)
+        w_cur = float(pdata["width"])
+        h_cur = float(pdata["height"])
+        need_page_break = False
+
+        if p_idx > 0:
+            # Explicit Section Break when page size or orientation changes (e.g. Portrait <-> Landscape)
+            if abs(w_cur - prev_w) > 4.0 or abs(h_cur - prev_h) > 4.0:
+                new_sec = doc.add_section(WD_SECTION.NEW_PAGE)
+                new_sec.orientation = WD_ORIENT.LANDSCAPE if w_cur > h_cur else WD_ORIENT.PORTRAIT
+                new_sec.page_width = Pt(w_cur)
+                new_sec.page_height = Pt(h_cur)
+                m_cur = pdata.get("margins") or {}
+                new_sec.top_margin = Pt(m_cur.get("top", 36.0))
+                new_sec.bottom_margin = Pt(m_cur.get("bottom", 36.0))
+                new_sec.left_margin = Pt(m_cur.get("left", 48.0))
+                new_sec.right_margin = Pt(m_cur.get("right", 48.0))
+                prev_w, prev_h = w_cur, h_cur
+            else:
+                need_page_break = True
+
         body_sz = pdata["body_size"]
         elems = pdata["elements"]
         m_page = pdata.get("margins") or {}
-        usable_h = max(200.0, pdata["height"] - m_page.get("top", 36.0) - m_page.get("bottom", 36.0))
+        usable_h = max(200.0, h_cur - m_page.get("top", 36.0) - m_page.get("bottom", 36.0))
         fill_ratio = pdata.get("content_span", 0.0) / usable_h
         is_dense_full_page = fill_ratio >= 0.88 and len(elems) > 18
 
+        emitted_on_page = False
         for el_idx, el in enumerate(elems):
             etype = el["type"]
             if etype == "paragraph":
@@ -607,7 +665,6 @@ def _build_docx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
                     para.paragraph_format.page_break_before = True
                     need_page_break = False
 
-                # Preserve faithful vertical paragraph gaps scaled by page fullness budget
                 gap_after = 4.5
                 if el_idx + 1 < len(elems) and "bbox" in el and "bbox" in elems[el_idx + 1]:
                     raw_gap = elems[el_idx + 1]["bbox"][1] - el["bbox"][3]
@@ -622,7 +679,8 @@ def _build_docx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
                     para.paragraph_format.keep_with_next = True
 
                 if el.get("bg"):
-                    _set_paragraph_shading(para, el["bg"])
+                    el_bg = apply_color_override(el["bg"], options.color_overrides) or el["bg"]
+                    _set_paragraph_shading(para, el_bg)
 
                 for l_idx, ln in enumerate(lines):
                     for s_idx, sp in enumerate(ln):
@@ -647,6 +705,7 @@ def _build_docx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
                     if l_idx < len(lines) - 1:
                         if not ln[-1]["text"].endswith((" ", "-")):
                             para.add_run(" ")
+                emitted_on_page = True
 
             elif etype == "table":
                 if need_page_break:
@@ -664,24 +723,28 @@ def _build_docx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
                     for c_i, cell_info in enumerate(row_cells):
                         cell = tbl.cell(r_i, c_i)
                         if cell_info.get("bg"):
-                            _set_cell_shading(cell, cell_info["bg"])
+                            c_bg = apply_color_override(cell_info["bg"], options.color_overrides) or cell_info["bg"]
+                            _set_cell_shading(cell, c_bg)
                         p = cell.paragraphs[0]
                         p.paragraph_format.space_before = Pt(1.5)
                         p.paragraph_format.space_after = Pt(1.5)
                         for sp in cell_info["spans"]:
-                            run = p.add_run(sp["text"])
+                            txt_t = apply_text_replacements(sp["text"], options.text_replacements)
+                            col_t = apply_color_override(sp["color"], options.color_overrides) or sp["color"]
+                            run = p.add_run(txt_t)
                             _set_run_font_and_shading(
                                 run,
                                 font_name=sp["font"],
                                 size_pt=sp["size"],
-                                color_hex=sp["color"],
+                                color_hex=col_t,
                                 bold=sp["bold"],
                                 italic=sp["italic"],
                                 underline=sp["underline"],
                                 strike=sp["strike"],
                                 superscript=sp["super"],
-                                bg_hex=sp["bg"],
+                                bg_hex=apply_color_override(sp["bg"], options.color_overrides) if sp.get("bg") else None,
                             )
+                emitted_on_page = True
 
             elif etype == "image":
                 if need_page_break:
@@ -689,11 +752,18 @@ def _build_docx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
                     need_page_break = False
                 try:
                     bio = io.BytesIO(el["bytes"])
-                    w_in = min(6.5, max(0.4, el["width_pt"] / 72.0))
+                    max_w_in = max(2.0, (w_cur - m_page.get("left", 48.0) - m_page.get("right", 48.0)) / 72.0)
+                    w_in = min(max_w_in, max(0.4, el["width_pt"] / 72.0))
                     doc.add_picture(bio, width=Inches(w_in))
+                    emitted_on_page = True
                 except Exception:
                     pass
 
+        if not emitted_on_page and need_page_break and p_idx < len(pages_data) - 1:
+            empty_p = doc.add_paragraph()
+            empty_p.paragraph_format.page_break_before = True
+
+    _cleanup_trailing_blank_docx_pages(doc)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
 
@@ -779,10 +849,22 @@ def _postprocess_pdf2docx(docx_path: Path, pdf_path: Path, options: ConversionOp
                     if v:
                         rFonts.set(qn(attr), resolve_font_name(v, options.font_overrides))
 
+    def apply_run_edits(run):
+        if options.text_replacements and run.text:
+            run.text = apply_text_replacements(run.text, options.text_replacements)
+        if options.color_overrides and run.font.color and run.font.color.rgb:
+            cur_hx = f"#{str(run.font.color.rgb).upper()}"
+            new_hx = apply_color_override(cur_hx, options.color_overrides)
+            if new_hx and new_hx != cur_hx:
+                from docx.shared import RGBColor
+                r_c, g_c, b_c = hex_to_rgb_tuple(new_hx)
+                run.font.color.rgb = RGBColor(r_c, g_c, b_c)
+
     for p in doc.paragraphs:
         _restore_missing_spaces_in_paragraph(p, line_lookup)
         for r in p.runs:
             fix_run_font(r)
+            apply_run_edits(r)
     for tbl in doc.tables:
         for row in tbl.rows:
             for cell in row.cells:
@@ -790,6 +872,7 @@ def _postprocess_pdf2docx(docx_path: Path, pdf_path: Path, options: ConversionOp
                     _restore_missing_spaces_in_paragraph(p, line_lookup)
                     for r in p.runs:
                         fix_run_font(r)
+                        apply_run_edits(r)
 
     # Also restore missing spaces & fix fonts inside floating frames/textboxes (<w:txbxContent>)
     for txbx_p in doc.element.xpath(".//*[local-name()='txbxContent']/*[local-name()='p']"):
@@ -798,25 +881,9 @@ def _postprocess_pdf2docx(docx_path: Path, pdf_path: Path, options: ConversionOp
         _restore_missing_spaces_in_paragraph(wp, line_lookup)
         for r in wp.runs:
             fix_run_font(r)
+            apply_run_edits(r)
 
-    # Remove empty paragraphs that immediately precede a section break (<w:pPr>/<w:sectPr>)
-    # or contain only an unnecessary spacer right before a page break
-    body = doc.element.body
-    children = list(body)
-    for idx, child in enumerate(children):
-        if child.tag.endswith("}p"):
-            pPr = child.find(qn("w:pPr"))
-            has_sect = pPr is not None and pPr.find(qn("w:sectPr")) is not None
-            if has_sect:
-                # Look at previous sibling; if it's an empty paragraph without drawings/breaks, drop it
-                if idx > 0 and children[idx - 1].tag.endswith("}p"):
-                    prev = children[idx - 1]
-                    if not "".join(prev.itertext()).strip() and not prev.xpath(".//*[local-name()='drawing' or local-name()='pict' or local-name()='br']"):
-                        try:
-                            body.remove(prev)
-                        except ValueError:
-                            pass
-
+    _cleanup_trailing_blank_docx_pages(doc)
     doc.save(str(docx_path))
 
 
@@ -1196,6 +1263,7 @@ def _build_rtf_from_structured(pages_data: List[Dict[str, Any]], output_path: Pa
 def _build_pptx_from_structured(pages_data: List[Dict[str, Any]], output_path: Path, options: ConversionOptions) -> None:
     from pptx import Presentation
     from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE
     from pptx.util import Pt
 
     prs = Presentation()
@@ -1206,40 +1274,78 @@ def _build_pptx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
 
     for pdata in pages_data:
         slide = prs.slides.add_slide(blank_layout)
+        pw = float(pdata["width"])
+        ph = float(pdata["height"])
+        sw_ratio = float(prs.slide_width) / max(1.0, float(Pt(pw)))
+        sh_ratio = float(prs.slide_height) / max(1.0, float(Pt(ph)))
+        sx_scale = min(sw_ratio, sh_ratio)
+
         if options.preserve_background and pdata.get("page_bg"):
             bg = slide.background
             fill = bg.fill
             fill.solid()
-            r, g, b = hex_to_rgb_tuple(pdata["page_bg"])
+            bg_c = apply_color_override(pdata["page_bg"], options.color_overrides) or pdata["page_bg"]
+            r, g, b = hex_to_rgb_tuple(bg_c)
             fill.fore_color.rgb = RGBColor(r, g, b)
+
+        # Render vector background/accent shapes faithfully as editable PowerPoint shapes
+        page_area = max(1.0, pw * ph)
+        for rect, hex_col in (pdata.get("filled_rects") or [])[:40]:
+            try:
+                if rect.width * rect.height >= page_area * 0.85:
+                    continue
+                if rect.width < 4 or rect.height < 4:
+                    continue
+                shp = slide.shapes.add_shape(
+                    MSO_SHAPE.RECTANGLE,
+                    Pt(rect.x0 * sx_scale),
+                    Pt(rect.y0 * sx_scale),
+                    Pt(rect.width * sx_scale),
+                    Pt(rect.height * sx_scale),
+                )
+                shp.line.fill.background()
+                shp.fill.solid()
+                c_rect = apply_color_override(hex_col, options.color_overrides) or hex_col
+                rc, gc, bc = hex_to_rgb_tuple(c_rect)
+                shp.fill.fore_color.rgb = RGBColor(rc, gc, bc)
+            except Exception:
+                continue
 
         for el in pdata["elements"]:
             if el["type"] == "paragraph":
                 x0, y0, x1, y1 = el["bbox"]
-                w = max(40.0, x1 - x0 + 8)
-                h = max(20.0, y1 - y0 + 6)
-                tb = slide.shapes.add_textbox(Pt(x0), Pt(y0), Pt(w), Pt(h))
+                w = max(40.0, (x1 - x0) * sx_scale + 8)
+                h = max(20.0, (y1 - y0) * sx_scale + 6)
+                tb = slide.shapes.add_textbox(Pt(x0 * sx_scale), Pt(y0 * sx_scale), Pt(w), Pt(h))
                 tf = tb.text_frame
                 tf.word_wrap = True
                 if el.get("bg"):
                     tb.fill.solid()
-                    r, g, b = hex_to_rgb_tuple(el["bg"])
+                    el_bg = apply_color_override(el["bg"], options.color_overrides) or el["bg"]
+                    r, g, b = hex_to_rgb_tuple(el_bg)
                     tb.fill.fore_color.rgb = RGBColor(r, g, b)
                 for l_idx, ln in enumerate(el["lines"]):
                     p = tf.paragraphs[0] if l_idx == 0 else tf.add_paragraph()
                     for sp in ln:
                         run = p.add_run()
-                        run.text = sp["text"]
+                        run.text = apply_text_replacements(sp["text"], options.text_replacements)
                         run.font.name = sp["font"]
-                        run.font.size = Pt(sp["size"])
+                        run.font.size = Pt(max(6.0, sp["size"] * sx_scale))
                         run.font.bold = sp["bold"]
                         run.font.italic = sp["italic"]
-                        r, g, b = hex_to_rgb_tuple(sp["color"])
+                        sp_col = apply_color_override(sp["color"], options.color_overrides) or sp["color"]
+                        r, g, b = hex_to_rgb_tuple(sp_col)
                         run.font.color.rgb = RGBColor(r, g, b)
             elif el["type"] == "image":
                 x0, y0, x1, y1 = el["bbox"]
                 try:
-                    slide.shapes.add_picture(io.BytesIO(el["bytes"]), Pt(x0), Pt(y0), Pt(x1 - x0), Pt(y1 - y0))
+                    slide.shapes.add_picture(
+                        io.BytesIO(el["bytes"]),
+                        Pt(x0 * sx_scale),
+                        Pt(y0 * sx_scale),
+                        Pt(max(8.0, (x1 - x0) * sx_scale)),
+                        Pt(max(8.0, (y1 - y0) * sx_scale)),
+                    )
                 except Exception:
                     pass
             elif el["type"] == "table":
@@ -1250,16 +1356,27 @@ def _build_pptx_from_structured(pages_data: List[Dict[str, Any]], output_path: P
                 if ncols == 0:
                     continue
                 x0, y0, x1, y1 = el["bbox"]
-                shape = slide.shapes.add_table(len(rows_data), ncols, Pt(x0), Pt(y0), Pt(max(80, x1 - x0)), Pt(max(30, y1 - y0)))
+                shape = slide.shapes.add_table(
+                    len(rows_data),
+                    ncols,
+                    Pt(x0 * sx_scale),
+                    Pt(y0 * sx_scale),
+                    Pt(max(80, (x1 - x0) * sx_scale)),
+                    Pt(max(30, (y1 - y0) * sx_scale)),
+                )
                 tbl = shape.table
                 for r_i, row_cells in enumerate(rows_data):
                     for c_i, c_info in enumerate(row_cells):
                         cell = tbl.cell(r_i, c_i)
                         if c_info.get("bg"):
                             cell.fill.solid()
-                            r, g, b = hex_to_rgb_tuple(c_info["bg"])
+                            cbg = apply_color_override(c_info["bg"], options.color_overrides) or c_info["bg"]
+                            r, g, b = hex_to_rgb_tuple(cbg)
                             cell.fill.fore_color.rgb = RGBColor(r, g, b)
-                        cell.text = "".join(sp["text"] for sp in c_info["spans"])
+                        cell.text = apply_text_replacements(
+                            "".join(sp["text"] for sp in c_info["spans"]),
+                            options.text_replacements,
+                        )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(output_path))

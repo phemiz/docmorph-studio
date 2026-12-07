@@ -354,3 +354,37 @@ def parse_page_range(page_range: str, total_pages: int) -> List[int]:
             except ValueError:
                 continue
     return sorted(selected) if selected else list(range(total_pages))
+
+
+def apply_color_override(hex_color: Optional[str], color_overrides: Optional[Dict[str, str]]) -> Optional[str]:
+    """Map an original #RRGGBB color to a user-selected override color (case-insensitive hex lookup)."""
+    if not hex_color or not color_overrides:
+        return hex_color
+    norm = hex_color.strip().upper()
+    if not norm.startswith("#"):
+        norm = "#" + norm
+    for src, dst in color_overrides.items():
+        if not src or not dst:
+            continue
+        s_norm = src.strip().upper()
+        if not s_norm.startswith("#"):
+            s_norm = "#" + s_norm
+        d_norm = dst.strip().upper()
+        if not d_norm.startswith("#"):
+            d_norm = "#" + d_norm
+        if s_norm == norm and len(d_norm) == 7:
+            return d_norm
+    return hex_color
+
+
+def apply_text_replacements(text: str, replacements: Optional[List[object]]) -> str:
+    """Apply live user find-and-replace substitutions cleanly while preserving surrounding text."""
+    if not text or not replacements:
+        return text
+    out = text
+    for item in replacements:
+        find_s = getattr(item, "find", None) if not isinstance(item, dict) else item.get("find")
+        rep_s = getattr(item, "replace", "") if not isinstance(item, dict) else item.get("replace", "")
+        if find_s:
+            out = out.replace(str(find_s), str(rep_s or ""))
+    return out

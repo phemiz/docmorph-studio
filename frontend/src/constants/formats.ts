@@ -166,6 +166,8 @@ export const DEFAULT_CONVERSION_OPTIONS: ConversionOptions = {
   dpi: 300,
   text_theme: 'paper',
   font_overrides: {},
+  color_overrides: {},
+  text_replacements: [],
 }
 
 export function normalizeExt(extOrFilename: string): string {
