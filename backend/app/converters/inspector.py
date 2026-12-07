@@ -1,5 +1,7 @@
 from __future__ import annotations
 import json
+import shutil
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -52,8 +54,84 @@ def _sample_edge_background_color(pix: fitz.Pixmap) -> Optional[str]:
     return hex_col
 
 
-def render_pdf_previews(pdf_path: Path, file_id: str, kind: str = "original", dpi: int = 144, max_pages: int = 50) -> List[str]:
-    """Render PDF pages to PNGs under PREVIEWS_DIR/{file_id}/{kind}/page_{n}.png and return URLs."""
+def get_cached_bridge_pdf(cache_key: str) -> Optional[Path]:
+    """Return cached intermediate PDF path if it exists and is non-empty."""
+    if not cache_key:
+        return None
+    p = TEMP_DIR / "bridge" / f"{cache_key}.pdf"
+    if p.exists() and p.is_file() and p.stat().st_size > 0:
+        return p
+    return None
+
+
+def set_cached_bridge_pdf(cache_key: str, pdf_path: Path, move: bool = False) -> Optional[Path]:
+    """Persist intermediate PDF in cache for instant reuse during conversion and Open/Edit In."""
+    if not cache_key or not pdf_path.exists() or pdf_path.stat().st_size == 0:
+        return None
+    dest = TEMP_DIR / "bridge" / f"{cache_key}.pdf"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if move:
+        if dest.exists():
+            try:
+                dest.unlink()
+            except Exception:
+                pass
+        shutil.move(str(pdf_path), str(dest))
+    else:
+        shutil.copy2(str(pdf_path), str(dest))
+    return dest
+
+
+_PREVIEW_RENDER_LOCK = threading.Lock()
+
+
+def render_single_pdf_page_preview(
+    pdf_path: Path,
+    file_id: str,
+    kind: str,
+    page_num: int,
+    dpi: int = 120,
+    prefetch_next: int = 2,
+) -> Optional[Path]:
+    """Lazily render a 1-indexed PDF page preview (plus small prefetch window) to PNG."""
+    out_dir = PREVIEWS_DIR / file_id / kind
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target_png = out_dir / f"page_{page_num}.png"
+    if target_png.exists() and target_png.stat().st_size > 0:
+        return target_png
+
+    with _PREVIEW_RENDER_LOCK:
+        if target_png.exists() and target_png.stat().st_size > 0:
+            return target_png
+        doc = fitz.open(str(pdf_path))
+        try:
+            total = len(doc)
+            if page_num < 1 or page_num > total:
+                return None
+            end_page = min(total, page_num + max(0, prefetch_next))
+            for p_one in range(page_num, end_page + 1):
+                p_file = out_dir / f"page_{p_one}.png"
+                if not p_file.exists() or p_file.stat().st_size == 0:
+                    pix = doc[p_one - 1].get_pixmap(dpi=dpi, alpha=False)
+                    pix.save(str(p_file))
+            return target_png if target_png.exists() else None
+        finally:
+            doc.close()
+
+
+def render_pdf_previews(
+    pdf_path: Path,
+    file_id: str,
+    kind: str = "original",
+    dpi: int = 120,
+    max_pages: Optional[int] = None,
+    eager_limit: int = 8,
+) -> List[str]:
+    """
+    Generate preview URLs for every page (no 50-page cap) while eagerly rendering
+    only the first `eager_limit` pages so multi-page documents open near-instantly.
+    Remaining pages are rendered lazily on-demand by /preview/{kind}/{page}.
+    """
     out_dir = PREVIEWS_DIR / file_id / kind
     out_dir.mkdir(parents=True, exist_ok=True)
     # Clear old previews of this kind
@@ -63,12 +141,14 @@ def render_pdf_previews(pdf_path: Path, file_id: str, kind: str = "original", dp
     urls: List[str] = []
     doc = fitz.open(str(pdf_path))
     try:
-        total = min(len(doc), max_pages)
+        total = len(doc) if max_pages is None else min(len(doc), max_pages)
+        eager = min(total, max(1, eager_limit))
         for i in range(total):
-            page = doc[i]
-            pix = page.get_pixmap(dpi=dpi, alpha=False)
-            out_file = out_dir / f"page_{i + 1}.png"
-            pix.save(str(out_file))
+            if i < eager:
+                page = doc[i]
+                pix = page.get_pixmap(dpi=dpi, alpha=False)
+                out_file = out_dir / f"page_{i + 1}.png"
+                pix.save(str(out_file))
             urls.append(f"/api/files/{file_id}/preview/{kind}/{i + 1}")
     finally:
         doc.close()
@@ -117,7 +197,17 @@ def inspect_pdf_fingerprint(pdf_path: Path, file_id: str, generate_previews: boo
             for old in out_dir.glob("page_*.png"):
                 old.unlink()
 
-        for p_idx, page in enumerate(doc):
+        eager_previews = min(page_count, 8)
+        if page_count <= 24:
+            scan_indices = list(range(page_count))
+        else:
+            # Scan first 12 pages plus 12 evenly spaced pages across huge documents for sub-second inspection
+            step = max(1, (page_count - 12) // 12)
+            sampled = list(range(12, page_count, step))[:12]
+            scan_indices = sorted(set(list(range(12)) + sampled))
+
+        for p_idx in scan_indices:
+            page = doc[p_idx]
             page_area = max(1.0, page.rect.width * page.rect.height)
             # Images
             imgs = page.get_images(full=True)
@@ -209,19 +299,22 @@ def inspect_pdf_fingerprint(pdf_path: Path, file_id: str, generate_previews: boo
                         col_hex = int_color_to_hex(int(span.get("color", 0)))
                         text_colors[col_hex] += 1
 
-            # Edge-pixel sampling & preview PNG generation
-            if generate_previews or not page_bg_candidates:
-                pix = page.get_pixmap(dpi=144 if generate_previews else 72, alpha=False)
+            # Edge-pixel sampling & eager preview PNG generation (first 8 pages; remaining rendered on-demand)
+            if (generate_previews and p_idx < eager_previews) or (not page_bg_candidates and p_idx < 3):
+                pix = page.get_pixmap(dpi=120 if (generate_previews and p_idx < eager_previews) else 72, alpha=False)
                 edge_bg = _sample_edge_background_color(pix)
                 if edge_bg:
                     page_bg_candidates[edge_bg] += 1
                     bg_colors[edge_bg] += 1
-                if generate_previews and p_idx < 50:
+                if generate_previews and p_idx < eager_previews:
                     out_file = PREVIEWS_DIR / file_id / "original" / f"page_{p_idx + 1}.png"
                     pix.save(str(out_file))
-                    preview_urls.append(f"/api/files/{file_id}/preview/original/{p_idx + 1}")
 
-        avg_chars_per_page = total_chars / max(1, page_count)
+        if generate_previews:
+            preview_urls = [f"/api/files/{file_id}/preview/original/{i + 1}" for i in range(page_count)]
+
+        scanned_divisor = max(1, len(scan_indices))
+        avg_chars_per_page = total_chars / scanned_divisor
         is_scanned = (total_images > 0 and avg_chars_per_page < 25)
 
         page_bg_color: Optional[str] = None
@@ -467,7 +560,8 @@ def inspect_document(file_path: Path, file_id: str, original_filename: str) -> I
     try:
         convert_to_pdf(file_path, temp_pdf, options=None)
         if temp_pdf.exists() and temp_pdf.stat().st_size > 0:
-            pdf_pages, _, pdf_fp, preview_urls = inspect_pdf_fingerprint(temp_pdf, file_id, generate_previews=True)
+            cached_bridge = set_cached_bridge_pdf(file_id, temp_pdf, move=True) or temp_pdf
+            pdf_pages, _, pdf_fp, preview_urls = inspect_pdf_fingerprint(cached_bridge, file_id, generate_previews=True)
             page_count = pdf_pages
             if fp is None:
                 fp = pdf_fp

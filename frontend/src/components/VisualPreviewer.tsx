@@ -292,6 +292,8 @@ export function VisualPreviewer({
   const [launchingAppId, setLaunchingAppId] = useState<string | null>(null)
   const [launchingLabel, setLaunchingLabel] = useState<string | null>(null)
   const [launchFeedback, setLaunchFeedback] = useState<LaunchFeedback | null>(null)
+  const [openPageScope, setOpenPageScope] = useState<'all' | 'batch10' | 'current'>('all')
+  const [pageJumpDraft, setPageJumpDraft] = useState<string | null>(null)
 
   const leftPaneRef = useRef<HTMLDivElement | null>(null)
   const rightPaneRef = useRef<HTMLDivElement | null>(null)
@@ -365,6 +367,20 @@ export function VisualPreviewer({
   const origUrl = resolveApiUrl(originalPages[safePageIdx])
   const convUrl = resolveApiUrl(convertedPages[safePageIdx])
 
+  const batch10Start = Math.max(1, Math.min(safePageIdx + 1, Math.max(1, totalPages - 9)))
+  const batch10End = Math.min(totalPages, batch10Start + 9)
+  const effectiveOpenPageRange = useMemo(() => {
+    if (totalPages <= 1 || openPageScope === 'all') return undefined
+    if (openPageScope === 'current') return String(safePageIdx + 1)
+    return `${batch10Start}-${batch10End}`
+  }, [totalPages, openPageScope, safePageIdx, batch10Start, batch10End])
+
+  const effectiveOpenCount = useMemo(() => {
+    if (totalPages <= 1 || openPageScope === 'all') return totalPages
+    if (openPageScope === 'current') return 1
+    return batch10End - batch10Start + 1
+  }, [totalPages, openPageScope, batch10Start, batch10End])
+
   // Keyboard ArrowLeft / ArrowRight page stepping
   useEffect(() => {
     if (totalPages <= 1) return
@@ -414,12 +430,12 @@ export function VisualPreviewer({
   const handleSelectOpenTarget = async (item: OpenTargetItem, forceDefault = false) => {
     setLaunchingAppId(item.id)
     setLaunchingLabel(
-      `Preparing ${totalPages} ${totalPages === 1 ? 'page' : 'pages'} for ${item.name}...`,
+      `Preparing ${effectiveOpenCount} ${effectiveOpenCount === 1 ? 'page' : 'pages'} for ${item.name}...`,
     )
     setLaunchFeedback(null)
 
     try {
-      const res = await openJobInApp(job.job_id, item.id, forceDefault)
+      const res = await openJobInApp(job.job_id, item.id, forceDefault, effectiveOpenPageRange)
       setOpenMenuOpen(false)
 
       if (res.mode === 'online' && res.url) {
@@ -589,8 +605,53 @@ export function VisualPreviewer({
             {openMenuOpen && (
               <div
                 role="menu"
-                className="absolute right-0 top-full mt-1.5 z-40 w-80 sm:w-96 max-h-[420px] overflow-y-auto rounded-xl border border-dm-border bg-dm-card shadow-xl p-2 space-y-2"
+                className="absolute right-0 top-full mt-1.5 z-40 w-80 sm:w-96 max-h-[460px] overflow-y-auto rounded-xl border border-dm-border bg-dm-card shadow-xl p-2 space-y-2"
               >
+                {totalPages > 1 && (
+                  <div className="px-2.5 py-2 rounded-lg bg-dm-subtle/80 border border-dm-border space-y-1.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-dm-secondary">
+                      Pages to Export & Open
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setOpenPageScope('all')}
+                        className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                          openPageScope === 'all'
+                            ? 'bg-dm-accent text-white'
+                            : 'bg-dm-card border border-dm-border text-dm-text hover:bg-dm-canvas'
+                        }`}
+                      >
+                        All {totalPages} Pages (1:1)
+                      </button>
+                      {totalPages > 10 && (
+                        <button
+                          type="button"
+                          onClick={() => setOpenPageScope('batch10')}
+                          className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                            openPageScope === 'batch10'
+                              ? 'bg-dm-accent text-white'
+                              : 'bg-dm-card border border-dm-border text-dm-text hover:bg-dm-canvas'
+                          }`}
+                        >
+                          Fast 10p ({batch10Start}–{batch10End})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setOpenPageScope('current')}
+                        className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                          openPageScope === 'current'
+                            ? 'bg-dm-accent text-white'
+                            : 'bg-dm-card border border-dm-border text-dm-text hover:bg-dm-canvas'
+                        }`}
+                      >
+                        Page {safePageIdx + 1} Only
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Section 1: Offline Desktop Apps */}
                 <div>
                   <div className="px-2.5 py-1.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-dm-secondary">
@@ -865,9 +926,43 @@ export function VisualPreviewer({
           >
             <ChevronLeft className="w-4 h-4" />
           </button>
-          <span className="font-mono-metric text-xs text-dm-text px-2">
-            Page {safePageIdx + 1} of {totalPages}
-          </span>
+          {totalPages > 1 ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                const parsed = parseInt(pageJumpDraft ?? '', 10)
+                if (!Number.isNaN(parsed)) {
+                  setPageIdx(Math.max(0, Math.min(totalPages - 1, parsed - 1)))
+                }
+                setPageJumpDraft(null)
+              }}
+              className="inline-flex items-center gap-1 font-mono-metric text-xs text-dm-text px-1"
+            >
+              <span>Page</span>
+              <input
+                type="number"
+                min={1}
+                max={totalPages}
+                value={pageJumpDraft ?? String(safePageIdx + 1)}
+                onFocus={() => setPageJumpDraft(String(safePageIdx + 1))}
+                onChange={(e) => setPageJumpDraft(e.target.value)}
+                onBlur={() => {
+                  const parsed = parseInt(pageJumpDraft ?? '', 10)
+                  if (!Number.isNaN(parsed)) {
+                    setPageIdx(Math.max(0, Math.min(totalPages - 1, parsed - 1)))
+                  }
+                  setPageJumpDraft(null)
+                }}
+                aria-label="Jump to page"
+                className="w-12 px-1.5 py-0.5 text-center rounded border border-dm-border bg-dm-canvas text-dm-text font-mono-metric text-xs focus:outline-none focus:border-dm-accent"
+              />
+              <span>of {totalPages}</span>
+            </form>
+          ) : (
+            <span className="font-mono-metric text-xs text-dm-text px-2">
+              Page {safePageIdx + 1} of {totalPages}
+            </span>
+          )}
           <button
             type="button"
             disabled={safePageIdx >= totalPages - 1}
@@ -934,6 +1029,18 @@ export function VisualPreviewer({
               Pg {i + 1}
             </button>
           ))}
+          {totalPages > 24 && safePageIdx >= 24 && (
+            <>
+              <span className="text-[11px] text-dm-secondary shrink-0 px-1">…</span>
+              <button
+                type="button"
+                onClick={() => setPageIdx(safePageIdx)}
+                className="px-2 py-0.5 rounded text-[11px] font-mono-metric shrink-0 bg-dm-accent text-white font-semibold cursor-pointer"
+              >
+                Pg {safePageIdx + 1}
+              </button>
+            </>
+          )}
           {totalPages > 24 && (
             <span className="text-[11px] text-dm-secondary shrink-0 px-1">+{totalPages - 24} more</span>
           )}

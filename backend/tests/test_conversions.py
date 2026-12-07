@@ -1163,3 +1163,86 @@ def test_single_page_all_platforms_and_live_pro_features(tmp_path: Path, monkeyp
         assert r_xc["page_count"] == 1
     finally:
         client.delete(f"/api/history/{xjid}")
+
+
+def test_large_65page_svg_previews_no_stacking_lazy_and_fast_open_in(tmp_path: Path, monkeypatch):
+    """Verify >50-page docs show all pages, never stack SVG pages onto Page 1, and lazy-render & slice fast."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.converters.open_in_export import _split_svg_page_fragments
+
+    # Build a 65-page PDF with distinct text on every page
+    src_pdf = tmp_path / "workbook_65.pdf"
+    doc = fitz.open()
+    for i in range(65):
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 120), f"WORKBOOK_PAGE_{i + 1}_UNIQUE_MARKER", fontsize=22, color=(0.05, 0.05, 0.4))
+        p.draw_rect(fitz.Rect(72, 160, 260, 240), color=(0.1, 0.5, 0.2), width=1.5)
+    doc.save(str(src_pdf))
+    doc.close()
+
+    # Do not spawn visible desktop GUI windows during pytest
+    monkeypatch.setattr("app.api.routes.launch_offline_app", lambda paths, app_id: "CorelDRAW")
+
+    client = TestClient(app)
+    with open(src_pdf, "rb") as f:
+        r_insp = client.post("/api/inspect", files={"file": ("workbook_65.pdf", f, "application/pdf")})
+    assert r_insp.status_code == 200
+    insp = r_insp.json()
+    assert insp["page_count"] == 65
+    # No 50-page truncation in preview URLs!
+    assert len(insp["preview_pages"]) == 65
+
+    fid = insp["file_id"]
+    # Lazy preview beyond initial eager batch (page 60) must render cleanly on-demand
+    r_orig60 = client.get(f"/api/files/{fid}/preview/original/60")
+    assert r_orig60.status_code == 200 and r_orig60.headers["content-type"] == "image/png"
+
+    rc = client.post("/api/convert", json={"file_id": fid, "target_format": "svg", "mode": "flow"})
+    assert rc.status_code == 200
+    jid = rc.json()["job_id"]
+    try:
+        for _ in range(120):
+            job = client.get(f"/api/jobs/{jid}").json()
+            if job["status"] in ("done", "error"):
+                break
+            time.sleep(0.1)
+        assert job["status"] == "done", job.get("error")
+        assert len(job["original_previews"]) == 65
+        assert len(job["converted_previews"]) == 65
+
+        # Download SVG and confirm 65 non-overlapping <g id="Page_N"> fragments & standalone PDF split
+        svg_path = tmp_path / "workbook_65.svg"
+        svg_path.write_bytes(client.get(f"/api/jobs/{jid}/download").content)
+        svg_txt = svg_path.read_text(encoding="utf-8")
+        assert '<g id="Page_1"' in svg_txt and '<g id="Page_65"' in svg_txt
+        assert len(_split_svg_page_fragments(svg_path)) == 65
+
+        # Confirm Converted Page 1 and Lazy Page 60 PNGs both render cleanly and differ (NOT stacked!)
+        r_conv1 = client.get(f"/api/files/{jid}/preview/converted/1")
+        r_conv60 = client.get(f"/api/files/{jid}/preview/converted/60")
+        assert r_conv1.status_code == 200 and r_conv60.status_code == 200
+        assert r_conv1.content != r_conv60.content
+
+        # Fast 10-page slice for CorelDRAW Open / Edit In
+        r_slice = client.post(f"/api/jobs/{jid}/open-in", json={"app_id": "coreldraw", "page_range": "10-19"})
+        assert r_slice.status_code == 200
+        d_slice = r_slice.json()
+        assert d_slice["page_count"] == 10
+        p_slice = fitz.open(str(d_slice["saved_path"]))
+        assert len(p_slice) == 10
+        assert "WORKBOOK_PAGE_10_UNIQUE_MARKER" in p_slice[0].get_text()
+        assert "WORKBOOK_PAGE_19_UNIQUE_MARKER" in p_slice[9].get_text()
+        p_slice.close()
+
+        # Full 65-page export for CorelDRAW Open / Edit In
+        r_full = client.post(f"/api/jobs/{jid}/open-in", json={"app_id": "coreldraw"})
+        assert r_full.status_code == 200
+        d_full = r_full.json()
+        assert d_full["page_count"] == 65
+        p_full = fitz.open(str(d_full["saved_path"]))
+        assert len(p_full) == 65
+        assert "WORKBOOK_PAGE_65_UNIQUE_MARKER" in p_full[64].get_text()
+        p_full.close()
+    finally:
+        client.delete(f"/api/history/{jid}")

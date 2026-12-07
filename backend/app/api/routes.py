@@ -17,6 +17,7 @@ from app.config import (
     ALL_OUTPUT_FORMATS,
     FORMAT_MATRIX,
     HISTORY_FILE,
+    IMAGE_INPUT_FORMATS,
     OUTPUTS_DIR,
     PREVIEWS_DIR,
     SUPPORTED_INPUT_FORMATS,
@@ -24,9 +25,14 @@ from app.config import (
     UPLOADS_DIR,
 )
 from app.converters.fidelity import compute_visual_fidelity, render_converted_previews
-from app.converters.forward import convert_to_pdf
-from app.converters.inspector import inspect_document
-from app.converters.open_in_export import prepare_open_in_export
+from app.converters.forward import _slice_pdf_pages, convert_to_pdf
+from app.converters.inspector import (
+    get_cached_bridge_pdf,
+    inspect_document,
+    render_single_pdf_page_preview,
+    set_cached_bridge_pdf,
+)
+from app.converters.open_in_export import prepare_open_in_export, render_single_svg_page_preview
 from app.converters.reverse import convert_doc_to_doc, convert_pdf_to_doc
 from app.models import (
     BatchConvertRequest,
@@ -163,11 +169,45 @@ def _run_conversion_job(job_id: str, req: ConvertRequest) -> None:
             message=f"Reconstructing {target.upper()} ({req.mode} profile)...",
         )
 
+        cached_bridge = (
+            get_cached_bridge_pdf(req.file_id)
+            if (src_ext != "pdf" and not req.options.font_overrides)
+            else None
+        )
+        office_bridge_exts = {"docx", "doc", "odt", "rtf", "html", "htm", "pptx", "ppt", "ppsx", "odp", "xlsx"}
+        direct_word_pair = src_ext in {"docx", "doc", "rtf", "odt", "html", "htm"} and target in {"docx", "doc", "rtf", "odt", "html", "txt"}
+        direct_ppt_pair = src_ext in {"ppt", "pptx", "ppsx", "pps", "potx", "pptm", "odp"} and target in {"pptx", "ppt", "ppsx", "potx", "odp"}
+
         if target == "pdf":
-            convert_to_pdf(src_path, out_path, options=req.options, warnings=warnings)
+            if (
+                cached_bridge is not None
+                and src_ext in office_bridge_exts
+                and not req.options.color_overrides
+                and not req.options.text_replacements
+            ):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(cached_bridge), str(out_path))
+                _slice_pdf_pages(out_path, req.options.page_range)
+            else:
+                convert_to_pdf(src_path, out_path, options=req.options, warnings=warnings)
         elif src_ext == "pdf":
             convert_pdf_to_doc(
                 src_path,
+                out_path,
+                target_format=target,
+                mode=req.mode,
+                options=req.options,
+                warnings=warnings,
+            )
+        elif (
+            cached_bridge is not None
+            and src_ext in office_bridge_exts
+            and src_ext not in IMAGE_INPUT_FORMATS
+            and not direct_word_pair
+            and not direct_ppt_pair
+        ):
+            convert_pdf_to_doc(
+                cached_bridge,
                 out_path,
                 target_format=target,
                 mode=req.mode,
@@ -504,23 +544,25 @@ def delete_history_item(job_id: str) -> Dict[str, Any]:
 class OpenInRequest(BaseModel):
     app_id: str
     force_system_default: bool = False
+    page_range: Optional[str] = None
 
 
 class ExtractPagesRequest(BaseModel):
     page_range: str = ""
 
 
-def _resolve_job_output_file(job_id: str) -> tuple[Path, str, Optional[Path], ConversionOptions]:
+def _resolve_job_output_file(job_id: str) -> tuple[Path, str, Optional[Path], ConversionOptions, Optional[str]]:
     with _STATE_LOCK:
         job = _JOBS.get(job_id)
     out_path = Path(job["output_path"]) if job and job.get("output_path") else None
     out_name = job.get("output_filename") if job else None
+    job_file_id: Optional[str] = job.get("file_id") if job else None
     src_path: Optional[Path] = None
     if job and job.get("source_path") and Path(job["source_path"]).exists():
         src_path = Path(job["source_path"])
-    elif job and job.get("file_id"):
+    elif job_file_id:
         try:
-            src_path = Path(_find_uploaded_file(job["file_id"])["path"])
+            src_path = Path(_find_uploaded_file(job_file_id)["path"])
         except Exception:
             src_path = None
     opts = ConversionOptions(**job["options"]) if (job and isinstance(job.get("options"), dict)) else ConversionOptions()
@@ -531,12 +573,12 @@ def _resolve_job_output_file(job_id: str) -> tuple[Path, str, Optional[Path], Co
             out_name = out_path.name[len(job_id) + 1 :]
     if not out_path or not out_path.exists():
         raise HTTPException(status_code=404, detail="Converted output file not found.")
-    return out_path, (out_name or out_path.name), src_path, opts
+    return out_path, (out_name or out_path.name), src_path, opts, job_file_id
 
 
 @router.get("/jobs/{job_id}/open-targets")
 def get_job_open_targets(job_id: str) -> Dict[str, Any]:
-    out_path, out_name, _, _ = _resolve_job_output_file(job_id)
+    out_path, out_name, _, _, _ = _resolve_job_output_file(job_id)
     ext = Path(out_name or out_path.name).suffix.lower().lstrip(".")
     return {
         "ext": ext,
@@ -556,7 +598,9 @@ def download_open_in_artifact(job_id: str, file: str):
 
 @router.post("/jobs/{job_id}/open-in")
 def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
-    out_path, out_name, src_path, opts = _resolve_job_output_file(job_id)
+    out_path, out_name, src_path, opts, job_file_id = _resolve_job_output_file(job_id)
+    if req.page_range is not None:
+        opts = opts.model_copy(update={"page_range": req.page_range.strip()})
     app_id = (req.app_id or "").strip().lower()
     if not app_id:
         raise HTTPException(status_code=400, detail="Missing 'app_id'.")
@@ -574,6 +618,7 @@ def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
             app_id=app_id,
             dest_dir=clean_dir,
             options=opts,
+            file_id=job_file_id,
         )
         dest = downloads_dir / dl_src.name
         if dest.exists():
@@ -612,6 +657,7 @@ def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
         app_id=app_id,
         dest_dir=clean_dir,
         options=opts,
+        file_id=job_file_id,
     )
     download_url = f"/api/jobs/{job_id}/open-in-download?file={dl_artifact.name}"
     page_word = "page" if page_count == 1 else "pages"
@@ -676,6 +722,9 @@ def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
             "page_count": page_count,
             "message": f"Prepared {page_count}-{page_word} '{dl_artifact.name}', but {display_name} failed to launch ({exc}).",
         }
+    extra_hint = ""
+    if app_id == "coreldraw" and page_count > 1:
+        extra_hint = " Choose 'All Pages' in CorelDRAW's Import PDF dialog to edit each page on its own tab."
     return {
         "launched": True,
         "not_installed": False,
@@ -686,13 +735,13 @@ def open_job_in_app(job_id: str, req: OpenInRequest) -> Dict[str, Any]:
         "download_url": download_url,
         "export_ext": export_ext,
         "page_count": page_count,
-        "message": f"Launched {page_count}-{page_word} '{dl_artifact.name}' in {app_name}.",
+        "message": f"Launched {page_count}-{page_word} '{dl_artifact.name}' in {app_name}.{extra_hint}",
     }
 
 
 @router.post("/jobs/{job_id}/open-in-coreldraw")
 def open_job_in_coreldraw(job_id: str) -> Dict[str, Any]:
-    out_path, out_name, src_path, opts = _resolve_job_output_file(job_id)
+    out_path, out_name, src_path, opts, job_file_id = _resolve_job_output_file(job_id)
     clean_dir = TEMP_DIR / "open" / job_id
     launch_primary, _, _, _, page_count = prepare_open_in_export(
         src_path=src_path,
@@ -701,6 +750,7 @@ def open_job_in_coreldraw(job_id: str) -> Dict[str, Any]:
         app_id="coreldraw",
         dest_dir=clean_dir,
         options=opts,
+        file_id=job_file_id,
     )
     try:
         open_in_coreldraw(launch_primary)
@@ -721,9 +771,14 @@ def extract_pages_pdf(file_id: str, req: ExtractPagesRequest):
     out_dir.mkdir(parents=True, exist_ok=True)
     bridge_pdf = out_dir / f"{stem}_bridge.pdf"
     if src_ext == "pdf":
-        shutil.copy2(str(src_path), str(bridge_pdf))
+        bridge_pdf = src_path
     else:
-        convert_to_pdf(src_path, bridge_pdf, options=ConversionOptions(preserve_background=True))
+        cached = get_cached_bridge_pdf(file_id)
+        if cached is not None:
+            bridge_pdf = cached
+        else:
+            convert_to_pdf(src_path, bridge_pdf, options=ConversionOptions(preserve_background=True))
+            set_cached_bridge_pdf(file_id, bridge_pdf, move=False)
 
     final_pdf = out_dir / f"{stem}_extracted.pdf"
     _ensure_pdf14_mediabox_cropbox(bridge_pdf, final_pdf, page_range=req.page_range)
@@ -737,6 +792,44 @@ def get_preview_image(file_id: str, kind: str, page: int):
     if page < 1:
         raise HTTPException(status_code=400, detail="Page must be >= 1.")
     img_path = PREVIEWS_DIR / file_id / kind / f"page_{page}.png"
-    if not img_path.exists():
-        raise HTTPException(status_code=404, detail=f"Preview page {page} not found.")
-    return FileResponse(path=str(img_path), media_type="image/png")
+    if img_path.exists() and img_path.stat().st_size > 0:
+        return FileResponse(path=str(img_path), media_type="image/png")
+
+    # Lazy on-demand rendering for pages beyond the initial eager preview batch
+    rendered: Optional[Path] = None
+    try:
+        if kind == "original":
+            meta = _find_uploaded_file(file_id)
+            src_path = Path(meta["path"])
+            src_ext = meta["ext"].lower().lstrip(".")
+            if src_ext == "pdf":
+                rendered = render_single_pdf_page_preview(src_path, file_id, "original", page, dpi=120)
+            else:
+                bridge = get_cached_bridge_pdf(file_id)
+                if bridge is None:
+                    tmp_pdf = TEMP_DIR / f"lazy_orig_{file_id}.pdf"
+                    convert_to_pdf(src_path, tmp_pdf, options=ConversionOptions(preserve_background=True))
+                    bridge = set_cached_bridge_pdf(file_id, tmp_pdf, move=True) or tmp_pdf
+                rendered = render_single_pdf_page_preview(bridge, file_id, "original", page, dpi=120)
+        else:
+            out_path, _, _, _, _ = _resolve_job_output_file(file_id)
+            out_ext = out_path.suffix.lower().lstrip(".")
+            if out_ext == "svg":
+                rendered = render_single_svg_page_preview(out_path, file_id, "converted", page, dpi=120)
+            elif out_ext == "pdf":
+                rendered = render_single_pdf_page_preview(out_path, file_id, "converted", page, dpi=120)
+            else:
+                bridge = get_cached_bridge_pdf(f"job_{file_id}")
+                if bridge is None:
+                    tmp_pdf = TEMP_DIR / f"lazy_conv_{file_id}.pdf"
+                    convert_to_pdf(out_path, tmp_pdf, options=ConversionOptions(preserve_background=True, theme="paper"))
+                    bridge = set_cached_bridge_pdf(f"job_{file_id}", tmp_pdf, move=True) or tmp_pdf
+                rendered = render_single_pdf_page_preview(bridge, file_id, "converted", page, dpi=120)
+    except HTTPException:
+        raise
+    except Exception:
+        rendered = None
+
+    if rendered and rendered.exists():
+        return FileResponse(path=str(rendered), media_type="image/png")
+    raise HTTPException(status_code=404, detail=f"Preview page {page} not found.")

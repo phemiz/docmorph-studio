@@ -11,7 +11,7 @@ from PIL import Image
 
 from app.config import PREVIEWS_DIR
 from app.converters.forward import convert_to_pdf
-from app.converters.inspector import render_fallback_text_preview, render_pdf_previews
+from app.converters.inspector import render_fallback_text_preview, render_pdf_previews, set_cached_bridge_pdf
 from app.models import ConversionOptions
 
 
@@ -19,18 +19,21 @@ def render_converted_previews(
     converted_path: Path,
     preview_id: str,
     file_id: Optional[str] = None,
-    dpi: int = 144,
+    dpi: int = 120,
 ) -> List[str]:
     """
     Render converted output document to PNG previews under PREVIEWS_DIR/{preview_id}/converted/.
-    Also mirrors to PREVIEWS_DIR/{file_id}/converted/ if file_id is given so
-    /api/files/{file_id}/preview/converted/{page} always resolves.
+    Uses fast eager rendering (first 8 pages) + full URL list so lazy requests render remaining pages
+    on-demand. Multi-page SVGs are split per page fragment so pages never stack on page 1.
     """
     ext = converted_path.suffix.lower().lstrip(".")
     urls: List[str] = []
 
-    if ext in ("pdf", "svg"):
-        urls = render_pdf_previews(converted_path, preview_id, kind="converted", dpi=dpi)
+    if ext == "svg":
+        from app.converters.open_in_export import render_svg_page_previews
+        urls = render_svg_page_previews(converted_path, preview_id, kind="converted", dpi=dpi, eager_limit=8)
+    elif ext == "pdf":
+        urls = render_pdf_previews(converted_path, preview_id, kind="converted", dpi=dpi, eager_limit=8)
     else:
         with tempfile.TemporaryDirectory(prefix="docmorph_prev_") as tmpdir:
             tmp_pdf = Path(tmpdir) / f"{converted_path.stem}.pdf"
@@ -38,7 +41,8 @@ def render_converted_previews(
                 opts = ConversionOptions(preserve_background=True, theme="paper")
                 convert_to_pdf(converted_path, tmp_pdf, options=opts)
                 if tmp_pdf.exists() and tmp_pdf.stat().st_size > 0:
-                    urls = render_pdf_previews(tmp_pdf, preview_id, kind="converted", dpi=dpi)
+                    cached = set_cached_bridge_pdf(f"job_{preview_id}", tmp_pdf, move=True) or tmp_pdf
+                    urls = render_pdf_previews(cached, preview_id, kind="converted", dpi=dpi, eager_limit=8)
             except Exception:
                 urls = []
 
@@ -177,11 +181,15 @@ def compute_visual_fidelity(
     orig_dir = PREVIEWS_DIR / file_id / "original"
     conv_dir = PREVIEWS_DIR / preview_id / "converted"
 
-    orig_pages = sorted(orig_dir.glob("page_*.png"))
-    conv_pages = sorted(conv_dir.glob("page_*.png"))
+    def _page_sort_key(p: Path) -> int:
+        m = re.search(r"(\d+)", p.stem)
+        return int(m.group(1)) if m else 0
+
+    orig_pages = sorted(orig_dir.glob("page_*.png"), key=_page_sort_key)
+    conv_pages = sorted(conv_dir.glob("page_*.png"), key=_page_sort_key)
 
     visual_scores: List[float] = []
-    n_compare = min(len(orig_pages), len(conv_pages), 10)
+    n_compare = min(len(orig_pages), len(conv_pages), 5)
     for i in range(n_compare):
         try:
             visual_scores.append(_page_visual_similarity(orig_pages[i], conv_pages[i]))

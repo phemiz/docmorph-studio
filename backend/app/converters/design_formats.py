@@ -752,7 +752,8 @@ def pdf_to_svg(
         svg_path.write_text(page_svgs[0][2], encoding="utf-8")
         return svg_path
 
-    # Stack multiple pages vertically inside one clean composite SVG document
+    # Stack multiple pages vertically inside distinct translated <g id="Page_N"> groups
+    # (nested <svg y="..."> offsets are ignored by PyMuPDF and many SVG importers)
     gap = 24.0
     max_w = max(w for w, _, _ in page_svgs)
     total_h = sum(h for _, h, _ in page_svgs) + gap * max(0, len(page_svgs) - 1)
@@ -761,11 +762,36 @@ def pdf_to_svg(
         f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
         f'version="1.1" width="{max_w:.2f}" height="{total_h:.2f}" viewBox="0 0 {max_w:.2f} {total_h:.2f}">'
     ]
+    _skip_ids = {"Page_Background", "Security_Pattern_And_Watermarks"}
     y_off = 0.0
-    for w, h, raw_svg in page_svgs:
+    for p_num, (w, h, raw_svg) in enumerate(page_svgs, start=1):
         cleaned = re.sub(r"<\?xml[^>]*\?>", "", raw_svg).strip()
-        cleaned = re.sub(r"<svg\b", f'<svg x="0" y="{y_off:.2f}"', cleaned, count=1)
-        chunks.append(cleaned)
+        # Extract inner body between root <svg ...> and closing </svg>
+        m_open = re.search(r"<svg\b[^>]*>", cleaned, flags=re.IGNORECASE)
+        close_idx = cleaned.rfind("</svg>")
+        if m_open and close_idx > m_open.end():
+            inner = cleaned[m_open.end() : close_idx].strip()
+        else:
+            inner = cleaned
+
+        # Namespace internal defs/clip/font/image IDs per page so pages never collide
+        prefix = f"p{p_num}_"
+        page_ids = {
+            m_id.group(1)
+            for m_id in re.finditer(r'\bid="([^"]+)"', inner)
+            if not m_id.group(1).startswith(("Layer_", "Page_", "Artwork_"))
+            and m_id.group(1) not in _skip_ids
+        }
+        if page_ids:
+            id_pat = "|".join(re.escape(i) for i in sorted(page_ids, key=len, reverse=True))
+            inner = re.sub(rf'\bid="({id_pat})"', lambda m: f'id="{prefix}{m.group(1)}"', inner)
+            inner = re.sub(rf'url\(#({id_pat})\)', lambda m: f'url(#{prefix}{m.group(1)})', inner)
+            inner = re.sub(rf'((?:xlink:)?href="#)({id_pat})(")', lambda m: f'{m.group(1)}{prefix}{m.group(2)}{m.group(3)}', inner)
+
+        chunks.append(
+            f'<g id="Page_{p_num}" data-page="{p_num}" data-width="{w:.2f}" data-height="{h:.2f}" '
+            f'transform="translate(0, {y_off:.2f})">\n{inner}\n</g>'
+        )
         y_off += h + gap
     chunks.append("</svg>")
     svg_path.write_text("\n".join(chunks), encoding="utf-8")
@@ -778,12 +804,22 @@ def svg_to_pdf(
     options: Optional[ConversionOptions] = None,
     warnings: Optional[List[str]] = None,
 ) -> Path:
-    """Render SVG vector graphics to crisp PDF via PyMuPDF (~40ms), falling back to headless Chrome/Edge."""
+    """Render single or multi-page SVG vector graphics to 1:1 crisp PDF via PyMuPDF (~40ms/page)."""
     import html as html_lib
+    from app.converters.open_in_export import _split_svg_page_fragments, _svg_to_multipage_pdf
     from app.utils.office import html_to_pdf_chrome
 
     options = options or ConversionOptions()
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        frags = _split_svg_page_fragments(svg_path)
+        if len(frags) > 1:
+            _svg_to_multipage_pdf(svg_path, pdf_path, page_range=options.page_range)
+            if pdf_path.exists() and pdf_path.stat().st_size > 0:
+                return pdf_path
+    except Exception:
+        pass
+
     try:
         svg_doc = fitz.open(str(svg_path))
         try:

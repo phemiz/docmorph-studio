@@ -121,13 +121,21 @@ export function openJobInApp(
   jobId: string,
   appId: string,
   forceSystemDefault = false,
+  pageRange?: string,
 ): Promise<OpenInAppResponse> {
+  const payload: { app_id: string; force_system_default: boolean; page_range?: string } = {
+    app_id: appId,
+    force_system_default: forceSystemDefault,
+  }
+  if (pageRange && pageRange.trim()) {
+    payload.page_range = pageRange.trim()
+  }
   return requestJson<OpenInAppResponse>(
     `/api/jobs/${encodeURIComponent(jobId)}/open-in`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ app_id: appId, force_system_default: forceSystemDefault }),
+      body: JSON.stringify(payload),
     },
   )
 }
