@@ -2,6 +2,11 @@
 
 High-fidelity bidirectional document conversion & visual fidelity inspection desktop studio (**Any Document ↔ PDF**), built with **FastAPI + PyMuPDF + RapidOCR + React + PyWebView**.
 
+## Project Links
+- **Live interface preview:** https://docmorph-studio.vercel.app/ (the hosted interface currently reports **Engine Offline**; cloud conversion is not yet available)
+- **Project article:** [Building a Document Conversion and Visual-Fidelity Workspace](docs/docmorph-studio-project-article.md)
+- **Source code:** https://github.com/phemiz/docmorph-studio
+
 ## Features
 - **Bidirectional Conversion:** Convert `.docx`, `.doc`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.csv`, `.json`, `.xml`, `.log`, `.pptx`, `.ppt`, `.ppsx`, `.pps`, `.potx`, `.pptm`, `.odp`, `.xlsx`, `.epub`, `.cdr`, `.cdt`, `.cmx`, `.svg`, `.psd`, `.psb`, `.jpg`, `.jpeg`, `.png`, `.webp`, `.bmp`, `.tif`, `.tiff`, and `.gif` ↔ `.pdf`, `.docx`, `.odt`, `.rtf`, `.html`, `.md`, `.txt`, `.pptx`, `.ppt`, `.psd`, `.svg`, `.cdr`.
 - **High-Fidelity Style & Background Preservation:** Extracts and preserves font families (with Windows font detection & overrides), fractional font sizes (`pt`), bold/italic/underline/strikethrough, text colors, highlights, table cell shading, and full-page backgrounds.
@@ -18,13 +23,13 @@ High-fidelity bidirectional document conversion & visual fidelity inspection des
 ## Local Development
 ```powershell
 # Quick launch (starts backend + frontend + browser)
-.\start-app.bat
+.\\start-app.bat
 ```
 Or run manually:
 ```powershell
 # Backend
 cd backend
-.\.venv\Scripts\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
+.\\.venv\\Scripts\\uvicorn.exe app.main:app --host 127.0.0.1 --port 8000
 
 # Frontend
 cd frontend
@@ -34,11 +39,11 @@ npm.cmd run dev
 ## Build Windows Executables (`.exe` + Setup Installer)
 Requires Python 3.12, Node.js, `desktop/requirements-desktop.txt` (`pyinstaller`, `pywebview`), and Inno Setup 6 (`JRSoftware.InnoSetup`):
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\desktop\build_windows.ps1
+powershell -ExecutionPolicy Bypass -File .\\desktop\\build_windows.ps1
 ```
 Outputs in `release/`:
-- `release\DocMorph-Studio-Setup.exe` — Standard Windows Setup Installer (Start Menu, Desktop shortcut, Uninstaller)
-- `release\DocMorphStudio-Portable.exe` — Standalone single-file portable executable
+- `release\\DocMorph-Studio-Setup.exe` — Standard Windows Setup Installer (Start Menu, Desktop shortcut, Uninstaller)
+- `release\\DocMorphStudio-Portable.exe` — Standalone single-file portable executable
 
 ## Cross-OS & Mobile Expansion
 - **Windows / macOS / Linux Desktop:** Bundle `frontend/dist` + Python engine via PyWebView or Tauri 2.0 (replace Windows COM with LibreOffice on macOS/Linux).
@@ -47,5 +52,5 @@ Outputs in `release/`:
 ## Testing
 ```powershell
 cd backend
-.\.venv\Scripts\python.exe -m pytest tests\test_conversions.py -v
+.\\.venv\\Scripts\\python.exe -m pytest tests\\test_conversions.py -v
 ```
