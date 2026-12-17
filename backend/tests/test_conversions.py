@@ -1498,3 +1498,40 @@ def test_native_vector_pdf_exports_editable_paths_and_opacity(tmp_path: Path):
     assert svg.count("<path") >= 2
     assert "fill-opacity" in svg
     assert "data:image/" not in svg
+
+
+def test_mixed_image_and_vector_pdf_preserves_native_overlays(tmp_path: Path):
+    """A scan-like background must not force overlaid PDF vectors through raster tracing."""
+    source = tmp_path / "mixed_image_vector.pdf"
+    output = tmp_path / "mixed_image_vector.svg"
+
+    background = Image.new("RGB", (800, 600), "white")
+    draw = ImageDraw.Draw(background)
+    for x in range(0, 800, 40):
+        draw.line((x, 0, x, 600), fill=(235, 238, 242), width=1)
+    for y in range(0, 600, 40):
+        draw.line((0, y, 800, y), fill=(235, 238, 242), width=1)
+    image_path = tmp_path / "background.png"
+    background.save(image_path)
+
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_image(page.rect, filename=str(image_path))
+    page.draw_rect(fitz.Rect(30, 30, 120, 100), color=(1, 0, 0), fill=(1, 0.8, 0.8))
+    page.draw_circle(fitz.Point(200, 80), 35, color=(0, 0, 1), fill=(0.7, 0.7, 1))
+    page.draw_line(fitz.Point(30, 150), fitz.Point(180, 190), color=(0, 0.5, 0))
+    page.draw_rect(fitz.Rect(230, 150, 360, 240), color=(0, 0, 0), width=3)
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert svg.count("<path") >= 4
+    assert "data:image/" in svg
+    assert 'id="Layer_3_Shapes_And_Lines"' in svg

@@ -623,12 +623,16 @@ def _is_image_dominated_page(page: fitz.Page) -> bool:
         default=0.0,
     )
     txt_len = len(page.get_text("text").strip())
-    if txt_len < 25:
-        return True
     try:
         drawings_count = len(page.get_drawings())
     except Exception:
         drawings_count = 0
+
+    # A large scan with little/no text is only considered raster-dominated when
+    # it has few native vector drawings. Mixed pages can legitimately have no
+    # text layer, so inspect vector overlays before classifying them as scans.
+    if txt_len < 25 and drawings_count < 4:
+        return True
     return (max_img_area / page_area) >= 0.70 and drawings_count < 4
 
 
