@@ -1428,3 +1428,32 @@ def test_uploaded_gradient_jpeg_exports_gradient_defs_in_complete_svg(tmp_path: 
     assert "<defs>" in svg and "<linearGradient" in svg
     assert 'fill="url(#Artwork_Gradient_' in svg
     assert 'id="Layer_2_Borders_And_Artwork"' in svg
+
+
+def test_transparent_png_upload_preserves_alpha_in_layered_svg(tmp_path: Path):
+    """Preserve real PNG transparency through image loading and complete SVG export."""
+    from PIL import Image, ImageDraw
+    from app.converters.design_formats import image_to_svg, _load_image_frames
+
+    source = tmp_path / "semi_transparent_logo.png"
+    image = Image.new("RGBA", (360, 260), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((65, 55, 295, 205), fill=(200, 24, 48, 128))
+    image.save(source)
+
+    frames = _load_image_frames(source)
+    assert frames[0].mode == "RGBA"
+    assert frames[0].getchannel("A").getextrema() == (0, 128)
+
+    output = tmp_path / "semi_transparent_logo.svg"
+    image_to_svg(
+        source,
+        output,
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=True),
+    )
+    svg = output.read_text(encoding="utf-8")
+    assert "<svg" in svg
+    assert 'id="Page_Background"' not in svg
+    assert 'id="Layer_2_Borders_And_Artwork"' in svg
+    assert 'fill-opacity="0.5020"' in svg or 'fill-opacity="0.502"' in svg

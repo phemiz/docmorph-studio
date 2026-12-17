@@ -501,10 +501,9 @@ def _load_image_frames(img_path: Path) -> List[Image.Image]:
                 break
             fixed = ImageOps.exif_transpose(frame.copy())
             if fixed.mode in ("RGBA", "LA") or ("transparency" in fixed.info):
-                rgba = fixed.convert("RGBA")
-                white = Image.new("RGB", rgba.size, (255, 255, 255))
-                white.paste(rgba, mask=rgba.split()[3])
-                frames.append(white)
+                # Keep the source alpha channel: SVG tracing can now preserve genuinely
+                # transparent pixels instead of permanently compositing them onto white.
+                frames.append(fixed.convert("RGBA"))
             else:
                 frames.append(fixed.convert("RGB"))
     if not frames:

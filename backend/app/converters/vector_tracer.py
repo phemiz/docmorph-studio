@@ -1016,10 +1016,22 @@ def decompose_raster_to_editable_svg(
     options = options or ConversionOptions()
     mode = (mode or "flow").lower()
 
+    # Retain alpha from source images (PNG/WebP/TIFF/GIF). PDF page renders are
+    # still RGB and cannot reveal transparency that was already flattened upstream.
+    source_rgba = img.convert("RGBA")
+    source_alpha = np.asarray(source_rgba.getchannel("A"), dtype=np.uint8)
+    has_source_transparency = bool(np.any(source_alpha < 255))
+
     info = analyze_raster_typography(img, page_w, page_h, options=options, run_ocr=True)
     arr_rgb: np.ndarray = info["arr_rgb"]
     img_w: int = info["img_w"]
     img_h: int = info["img_h"]
+    if source_alpha.shape != (img_h, img_w):
+        source_alpha = np.asarray(
+            source_rgba.getchannel("A").resize((img_w, img_h), Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+        has_source_transparency = bool(np.any(source_alpha < 255))
     sx: float = info["sx"]
     sy: float = info["sy"]
     edge_bg: str = info["edge_bg"]
@@ -1274,6 +1286,14 @@ def decompose_raster_to_editable_svg(
             255,
             0,
         ).astype(np.uint8)
+        if has_source_transparency:
+            # Segmentation identifies the object silhouette; source alpha supplies
+            # its actual per-pixel opacity, including partially transparent edges.
+            comp_alpha = (
+                comp_alpha.astype(np.uint16)
+                * source_alpha[by : by + bh, bx : bx + bw].astype(np.uint16)
+                // 255
+            ).astype(np.uint8)
         # Skip faint sparse scatter (likely faint watermark stroke remnants that belong in Layer 1)
         sub_dists = bg_dist[by : by + bh, bx : bx + bw][comp_alpha > 0]
         if len(sub_dists) == 0 or float(np.median(sub_dists)) < 42.0:
@@ -1284,10 +1304,12 @@ def decompose_raster_to_editable_svg(
         comp_mask_full[by : by + bh, bx : bx + bw] = comp_alpha
         artwork_erase_mask = np.maximum(artwork_erase_mask, cv2.dilate(comp_mask_full, np.ones((3, 3), np.uint8), iterations=1))
 
-        # Keep crisp interior core pixels at 255 alpha while only feathering 1px outer border
-        soft_alpha = cv2.GaussianBlur(comp_alpha, (3, 3), 0)
-        eroded_art = cv2.erode(comp_alpha, np.ones((3, 3), np.uint8), iterations=1)
-        comp_alpha = np.where(eroded_art > 0, 255, soft_alpha).astype(np.uint8)
+        # For opaque sources, feather only the silhouette edge. For RGBA sources,
+        # retain source opacity exactly rather than forcing interior pixels to 255.
+        if not has_source_transparency:
+            soft_alpha = cv2.GaussianBlur(comp_alpha, (3, 3), 0)
+            eroded_art = cv2.erode(comp_alpha, np.ones((3, 3), np.uint8), iterations=1)
+            comp_alpha = np.where(eroded_art > 0, 255, soft_alpha).astype(np.uint8)
         crop_rgb = work_rgb[by : by + bh, bx : bx + bw]
         crop_rgba = np.dstack([crop_rgb, comp_alpha])
 
@@ -1312,20 +1334,28 @@ def decompose_raster_to_editable_svg(
     layer1_bg: List[str] = []
     edge_bg_out = apply_color_override(edge_bg, options.color_overrides) or edge_bg
     if options.preserve_background:
-        layer1_bg.append(
-            f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg_out}"/>'
-        )
-        # Inpaint ONLY extracted text strokes, vector shapes, and Layer 2 foreground artwork -> preserves 100% of
-        # subtle guilloche paper security pattern + unclipped diagonal 'SAMPLE ONLY' watermarks!
+        if not has_source_transparency:
+            layer1_bg.append(
+                f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg_out}"/>'
+            )
+        # Remove extracted foreground objects from the background image while preserving
+        # its original alpha channel. This avoids flattening transparent PNG/WebP canvases.
         remove_mask = np.maximum(text_ink_mask, np.maximum(geom_erase_mask, artwork_erase_mask))
         bg_only_bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
         if np.any(remove_mask > 0):
             bg_only_bgr = cv2.inpaint(bg_only_bgr, remove_mask, 3, cv2.INPAINT_TELEA)
         bg_only_rgb = cv2.cvtColor(bg_only_bgr, cv2.COLOR_BGR2RGB)
-        # Only embed raster watermark/pattern image if there is genuine subtle pattern/watermark detail beyond flat edge_bg
         bg_delta = np.linalg.norm(bg_only_rgb.astype(np.int16) - bg_rgb, axis=2)
-        if float(np.percentile(bg_delta, 95)) > 3.5:
-            pil_bg = Image.fromarray(bg_only_rgb, mode="RGB")
+        if has_source_transparency:
+            bg_alpha = source_alpha.copy()
+            bg_alpha[remove_mask > 0] = 0
+            visible_delta = bg_delta[bg_alpha > 0]
+            has_background_detail = visible_delta.size > 0 and float(np.percentile(visible_delta, 95)) > 3.5
+            pil_bg = Image.fromarray(np.dstack([bg_only_rgb, bg_alpha]), mode="RGBA") if has_background_detail else None
+        else:
+            has_background_detail = float(np.percentile(bg_delta, 95)) > 3.5
+            pil_bg = Image.fromarray(bg_only_rgb, mode="RGB") if has_background_detail else None
+        if pil_bg is not None:
             buf_bg = io.BytesIO()
             pil_bg.save(buf_bg, format="PNG")
             b64_bg = base64.b64encode(buf_bg.getvalue()).decode("ascii")
@@ -1333,7 +1363,7 @@ def decompose_raster_to_editable_svg(
                 f'    <image id="Security_Pattern_And_Watermarks" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" '
                 f'xlink:href="data:image/png;base64,{b64_bg}"/>'
             )
-    else:
+    elif not has_source_transparency:
         layer1_bg.append(
             f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="#FFFFFF"/>'
         )
