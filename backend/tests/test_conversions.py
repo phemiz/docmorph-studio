@@ -1395,3 +1395,36 @@ def test_raster_svg_keeps_flat_colour_artwork_as_solid_fill():
     )
     assert "<linearGradient" not in svg
     assert "fill=\"#1450B4\"" in svg or "fill=\"#1450B4\"".lower() in svg.lower()
+
+
+def test_uploaded_gradient_jpeg_exports_gradient_defs_in_complete_svg(tmp_path: Path):
+    """Exercise the upload-to-SVG route, not only the isolated colour-tracing helper."""
+    import numpy as np
+    from app.converters.reverse import convert_doc_to_doc
+
+    height, width = 480, 720
+    pixels = np.full((height, width, 3), 248, dtype=np.uint8)
+    for x in range(120, 600):
+        t = (x - 120) / 479
+        pixels[130:350, x, :] = [
+            int(235 * (1 - t) + 18 * t),
+            int(35 + 155 * t),
+            int(55 + 90 * t),
+        ]
+
+    source = tmp_path / "gradient_flyer.jpg"
+    Image.fromarray(pixels).save(source, quality=98)
+    output = tmp_path / "gradient_flyer.svg"
+    convert_doc_to_doc(
+        source,
+        output,
+        "svg",
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert "<svg" in svg
+    assert "<defs>" in svg and "<linearGradient" in svg
+    assert 'fill="url(#Artwork_Gradient_' in svg
+    assert 'id="Layer_2_Borders_And_Artwork"' in svg
