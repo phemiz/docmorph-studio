@@ -501,10 +501,9 @@ def _load_image_frames(img_path: Path) -> List[Image.Image]:
                 break
             fixed = ImageOps.exif_transpose(frame.copy())
             if fixed.mode in ("RGBA", "LA") or ("transparency" in fixed.info):
-                rgba = fixed.convert("RGBA")
-                white = Image.new("RGB", rgba.size, (255, 255, 255))
-                white.paste(rgba, mask=rgba.split()[3])
-                frames.append(white)
+                # Keep the source alpha channel: SVG tracing can now preserve genuinely
+                # transparent pixels instead of permanently compositing them onto white.
+                frames.append(fixed.convert("RGBA"))
             else:
                 frames.append(fixed.convert("RGB"))
     if not frames:
@@ -623,14 +622,268 @@ def _is_image_dominated_page(page: fitz.Page) -> bool:
         (fitz.Rect(im["bbox"]).width * fitz.Rect(im["bbox"]).height for im in imgs if im.get("bbox")),
         default=0.0,
     )
-    txt_len = len(page.get_text("text").strip())
-    if txt_len < 25:
-        return True
     try:
         drawings_count = len(page.get_drawings())
     except Exception:
         drawings_count = 0
-    return (max_img_area / page_area) >= 0.70 and drawings_count < 4
+
+    # Text can be absent on mixed pages, so use native vector content as the
+    # deciding signal: preserve any page that combines a raster image with PDF
+    # drawing commands instead of flattening those drawings through tracing.
+    if drawings_count > 0:
+        return False
+    return (max_img_area / page_area) >= 0.70
+
+
+def _apply_pdf_luminosity_mask_backdrop(
+    doc: fitz.Document,
+    svg_text: str,
+    warnings: List[str],
+    page_number: int,
+    page_xref: int,
+) -> str:
+    """Restore an explicit PDF /BC backdrop on a single unambiguous SVG luminosity mask.
+
+    PyMuPDF currently initializes exported luminosity-mask content with white,
+    irrespective of the PDF soft-mask dictionary's /BC value. Only patch when
+    the document and page expose exactly one candidate mask; otherwise avoid
+    guessing which SVG mask belongs to which PDF object.
+    """
+    import re
+
+    # Walk only indirect objects reachable from this page's resource dictionary.
+    # Scanning the whole document incorrectly mixes masks from unrelated pages.
+    resource_kind, resource_value = doc.xref_get_key(page_xref, "Resources")
+    ancestor_xref = page_xref
+    visited_ancestors: Set[int] = set()
+    while resource_kind == "null" and ancestor_xref not in visited_ancestors:
+        visited_ancestors.add(ancestor_xref)
+        parent_kind, parent_value = doc.xref_get_key(ancestor_xref, "Parent")
+        if parent_kind != "xref":
+            break
+        ancestor_xref = int(parent_value.split()[0])
+        resource_kind, resource_value = doc.xref_get_key(
+            ancestor_xref, "Resources"
+        )
+    if resource_kind == "null":
+        return svg_text
+
+    pending = [
+        int(ref)
+        for ref in re.findall(r"(\d+)\s+\d+\s+R", resource_value)
+    ]
+    reachable: Set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current <= 0 or current in reachable or current >= doc.xref_length():
+            continue
+        reachable.add(current)
+        try:
+            object_text = doc.xref_object(current)
+        except Exception:
+            continue
+        pending.extend(
+            int(ref)
+            for ref in re.findall(r"(\d+)\s+\d+\s+R", object_text)
+            if int(ref) not in reachable
+        )
+
+    luminosity_masks: List[Tuple[int, List[float], Optional[str]]] = []
+    for xref in sorted(reachable):
+        kind, value = doc.xref_get_key(xref, "S")
+        if kind != "name" or value != "/Luminosity":
+            continue
+
+        group_kind, group_value = doc.xref_get_key(xref, "G")
+        color_space = None
+        if group_kind == "xref":
+            group_xref = int(group_value.split()[0])
+            group_dict_kind, group_dict = doc.xref_get_key(group_xref, "Group")
+            if group_dict_kind == "dict":
+                cs_match = re.search(
+                    r"/CS\s*/(DeviceGray|DeviceRGB)\b",
+                    group_dict,
+                )
+                if cs_match:
+                    color_space = cs_match.group(1)
+
+        bc_kind, bc_value = doc.xref_get_key(xref, "BC")
+        if bc_kind == "null":
+            component_count = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+            if component_count is None:
+                warnings.append(
+                    f"PDF page {page_number}: luminosity soft mask omits /BC and "
+                    "uses an unsupported or unresolved colour space; its SVG "
+                    "backdrop was left unchanged."
+                )
+                continue
+            # PDF default backdrop colour is zero for each component.
+            components = [0.0] * component_count
+        elif bc_kind == "array":
+            try:
+                components = [
+                    float(item)
+                    for item in re.findall(
+                        r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?",
+                        bc_value,
+                    )
+                ]
+            except (TypeError, ValueError):
+                continue
+            if not components or not all(0.0 <= item <= 1.0 for item in components):
+                continue
+        else:
+            continue
+
+        luminosity_masks.append((xref, components, color_space))
+
+    # ExtGState objects commonly contain /SMask as an inline dictionary.
+    # Ask MuPDF for that top-level value, then resolve its indirect /G Form
+    # XObject and direct /BC array without scanning nested dictionaries.
+    for xref in sorted(reachable):
+        smask_kind, smask_value = doc.xref_get_key(xref, "SMask")
+        if smask_kind != "dict" or not re.search(
+            r"/S\s*/Luminosity\b", smask_value
+        ):
+            continue
+
+        group_match = re.search(r"/G\s+(\d+)\s+\d+\s+R", smask_value)
+        if not group_match:
+            warnings.append(
+                f"PDF page {page_number}: an inline luminosity soft mask has no "
+                "resolvable /G Form XObject; SVG backdrops were left unchanged."
+            )
+            return svg_text
+        group_xref = int(group_match.group(1))
+        group_dict_kind, group_dict = doc.xref_get_key(group_xref, "Group")
+        color_space = None
+        if group_dict_kind == "dict":
+            cs_match = re.search(
+                r"/CS\s*/(DeviceGray|DeviceRGB)\b", group_dict
+            )
+            if cs_match:
+                color_space = cs_match.group(1)
+
+        bc_match = re.search(r"/BC\s*\[([^\]]*)\]", smask_value)
+        if bc_match:
+            try:
+                components = [
+                    float(item)
+                    for item in re.findall(
+                        r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?",
+                        bc_match.group(1),
+                    )
+                ]
+            except ValueError:
+                components = []
+        else:
+            component_count = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+            components = [0.0] * component_count if component_count else []
+
+        expected_components = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+        if (
+            expected_components is None
+            or len(components) != expected_components
+            or not all(0.0 <= item <= 1.0 for item in components)
+        ):
+            warnings.append(
+                f"PDF page {page_number}: an inline luminosity soft mask uses an "
+                "unsupported or unresolved colour space or /BC value; SVG "
+                "backdrops were left unchanged."
+            )
+            return svg_text
+        luminosity_masks.append((xref, components, color_space))
+
+    svg_masks = []
+    for match in re.finditer(r"<mask\b[^>]*>", svg_text, flags=re.IGNORECASE):
+        tag = match.group(0)
+        if re.search(r'\bmask-type=["\']luminance["\']', tag, flags=re.IGNORECASE):
+            id_match = re.search(r'\bid=["\']([^"\']+)["\']', tag, flags=re.IGNORECASE)
+            if id_match:
+                svg_masks.append(id_match.group(1))
+
+    if not luminosity_masks or not svg_masks:
+        return svg_text
+    if len(luminosity_masks) != len(svg_masks):
+        warnings.append(
+            f"PDF page {page_number}: the number of PDF luminosity masks does not "
+            "match the exported SVG masks; backdrop colours were left unchanged."
+        )
+        return svg_text
+
+    backdrops = []
+    for _, components, color_space in luminosity_masks:
+        expected_components = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+        if expected_components is None or len(components) != expected_components:
+            warnings.append(
+                f"PDF page {page_number}: luminosity soft-mask /BC uses an unsupported "
+                "or unresolved colour space; SVG backdrops were left unchanged."
+            )
+            return svg_text
+        if color_space == "DeviceGray":
+            rgb = [int(round(components[0] * 255))] * 3
+        else:
+            rgb = [int(round(value * 255)) for value in components]
+        backdrops.append("#{0:02x}{1:02x}{2:02x}".format(*rgb))
+
+    if len(set(backdrops)) != 1:
+        warnings.append(
+            f"PDF page {page_number}: multiple luminosity soft masks use different "
+            "backdrop colours; their SVG backdrops were left unchanged because a "
+            "reliable PDF-to-SVG mask mapping was not available."
+        )
+        return svg_text
+
+    backdrop = backdrops[0]
+    updated_svg = svg_text
+    for mask_id in svg_masks:
+        contents_id = f"{mask_id}_contents"
+        contents_start = re.search(
+            rf'<g\b[^>]*\bid=["\']{re.escape(contents_id)}["\'][^>]*>',
+            updated_svg,
+            flags=re.IGNORECASE,
+        )
+        if not contents_start:
+            warnings.append(
+                f"PDF page {page_number}: exported luminosity-mask contents could not "
+                "be located; SVG backdrops were left unchanged."
+            )
+            return svg_text
+
+        mask_start = re.search(
+            rf'<mask\b[^>]*\bid=["\']{re.escape(mask_id)}["\'][^>]*>',
+            updated_svg[contents_start.end():],
+            flags=re.IGNORECASE,
+        )
+        if not mask_start:
+            warnings.append(
+                f"PDF page {page_number}: an exported luminosity-mask definition could "
+                "not be located; SVG backdrops were left unchanged."
+            )
+            return svg_text
+        contents_end = contents_start.end() + mask_start.start()
+        contents = updated_svg[contents_start.end():contents_end]
+        backdrop_rect = re.compile(
+            r'(<rect\b[^>]*\bfill=["\'])white(["\'][^>]*/?>)',
+            flags=re.IGNORECASE,
+        )
+        updated_contents, replacements = backdrop_rect.subn(
+            rf'\g<1>{backdrop}\g<2>', contents, count=1
+        )
+        if replacements != 1:
+            warnings.append(
+                f"PDF page {page_number}: PyMuPDF's luminosity-mask backdrop rectangle "
+                "was not found; SVG backdrops were left unchanged."
+            )
+            return svg_text
+
+        updated_svg = (
+            updated_svg[:contents_start.end()]
+            + updated_contents
+            + updated_svg[contents_end:]
+        )
+
+    return updated_svg
 
 
 def image_to_svg(
@@ -742,7 +995,11 @@ def pdf_to_svg(
                 )
             else:
                 from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
-                svg_text = normalize_svg_to_coreldraw_layers(page.get_svg_image(text_as_path=False))
+                raw_svg = page.get_svg_image(text_as_path=False)
+                raw_svg = _apply_pdf_luminosity_mask_backdrop(
+                    doc, raw_svg, warnings, idx + 1, page.xref
+                )
+                svg_text = normalize_svg_to_coreldraw_layers(raw_svg)
             page_svgs.append((pw, ph, svg_text))
     finally:
         doc.close()

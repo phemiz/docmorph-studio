@@ -392,6 +392,8 @@ def _trace_crop_to_paths(
     y_off_pt: float,
     w_pt: float,
     h_pt: float,
+    gradient_defs: Optional[List[str]] = None,
+    gradient_id: Optional[str] = None,
 ) -> List[str]:
     """Trace an RGBA graphic object crop into standalone SVG <path> elements."""
     ch, cw = crop_rgba.shape[:2]
@@ -411,13 +413,103 @@ def _trace_crop_to_paths(
     if len(fg_pixels) < 12:
         return []
 
-    k = min(14, max(2, len(np.unique((fg_pixels // 28).astype(np.int32), axis=0))))
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 1.5)
-    _, labels_fg, centers = cv2.kmeans(fg_pixels, k, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+    # Detect only clean, approximately linear one-axis gradients. Complex or
+    # multi-directional colour fields continue through the palette tracer.
+    gradient_axis = None
+    gradient_samples = []
+    gradient_score = 0.0
+    if gradient_defs is not None and gradient_id and int(np.count_nonzero(fg)) >= 120:
+        for axis in (1, 0):  # x first, then y
+            axis_len = tw if axis == 1 else th
+            bins = min(9, max(5, axis_len // 12))
+            edges = np.linspace(0, axis_len, bins + 1, dtype=int)
+            samples = []
+            positions = []
+            for bi in range(bins):
+                if axis == 1:
+                    region = fg[:, edges[bi]:edges[bi + 1]]
+                    pixels = small[:, edges[bi]:edges[bi + 1], :3][region]
+                else:
+                    region = fg[edges[bi]:edges[bi + 1], :]
+                    pixels = small[edges[bi]:edges[bi + 1], :, :3][region]
+                if len(pixels) < 4:
+                    continue
+                samples.append(np.median(pixels, axis=0))
+                positions.append((bi + 0.5) / bins)
+            if len(samples) < 5:
+                continue
+            sample_arr = np.asarray(samples, dtype=np.float32)
+            pos_arr = np.asarray(positions, dtype=np.float32)
+            predicted = np.column_stack([np.ones(len(pos_arr)), pos_arr]) @ np.linalg.lstsq(
+                np.column_stack([np.ones(len(pos_arr)), pos_arr]), sample_arr, rcond=None
+            )[0]
+            total_var = float(np.sum((sample_arr - sample_arr.mean(axis=0)) ** 2))
+            residual = float(np.sum((sample_arr - predicted) ** 2))
+            score = 1.0 - residual / max(total_var, 1.0)
+            span = float(np.linalg.norm(sample_arr[-1] - sample_arr[0]))
+            if score >= 0.94 and span >= 42.0 and score > gradient_score:
+                gradient_axis, gradient_samples, gradient_score = axis, sample_arr, score
+
+    if gradient_axis is not None:
+        mask = (fg.astype(np.uint8) * 255)
+        contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_KCOS)
+        d_cmds = []
+        vx, vy = w_pt / tw, h_pt / th
+        for cnt in contours:
+            if abs(cv2.contourArea(cnt)) < 3.0:
+                continue
+            approx = cv2.approxPolyDP(cnt, max(0.25, min(1.0, 0.0015 * cv2.arcLength(cnt, True))), True)
+            if len(approx) < 3:
+                continue
+            pts = approx.reshape(-1, 2)
+            seg = [f"M {x_off_pt + pts[0][0] * vx:.2f} {y_off_pt + pts[0][1] * vy:.2f}"]
+            seg.extend(f"L {x_off_pt + px * vx:.2f} {y_off_pt + py * vy:.2f}" for px, py in pts[1:])
+            seg.append("Z")
+            d_cmds.append(" ".join(seg))
+        if d_cmds:
+            stops = []
+            for si, color in enumerate(gradient_samples):
+                hx = rgb_tuple_to_hex(tuple(int(v) for v in np.clip(np.rint(color), 0, 255)))
+                stops.append(f'<stop offset="{si / (len(gradient_samples) - 1):.3f}" stop-color="{hx}"/>')
+            if gradient_axis == 1:
+                x1, y1, x2, y2 = x_off_pt, y_off_pt, x_off_pt + w_pt, y_off_pt
+            else:
+                x1, y1, x2, y2 = x_off_pt, y_off_pt, x_off_pt, y_off_pt + h_pt
+            gradient_defs.append(
+                f'<linearGradient id="{gradient_id}" gradientUnits="userSpaceOnUse" '
+                f'x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}">'
+                + "".join(stops) + '</linearGradient>'
+            )
+            opacity = float(np.median(small[:, :, 3][fg])) / 255.0
+            opacity_attr = f' fill-opacity="{opacity:.4f}"' if opacity < 0.999 else ""
+            return [f'<path fill="url(#{gradient_id})"{opacity_attr} fill-rule="evenodd" d="{" ".join(d_cmds)}"/>']
+
+    # Avoid forcing two colours onto genuinely monochrome artwork. The previous
+    # minimum of two clusters could create false colour fringes around simple logos.
+    unique_colors = len(np.unique((fg_pixels // 28).astype(np.int32), axis=0))
+    k = max(1, min(12, unique_colors, len(fg_pixels)))
+    if k == 1:
+        labels_fg = np.zeros((len(fg_pixels), 1), dtype=np.int32)
+        centers = np.mean(fg_pixels, axis=0, keepdims=True)
+    else:
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.8)
+        # Fixed seed makes exports repeatable: identical input produces identical palette/path grouping.
+        cv2.setRNGSeed(42)
+        _, labels_fg, centers = cv2.kmeans(
+            fg_pixels, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS
+        )
 
     label_map = np.full((th, tw), -1, dtype=np.int32)
     label_map[fg] = labels_fg.flatten()
-    centers_u8 = np.clip(centers, 0, 255).astype(np.uint8)
+    centers_u8 = np.clip(np.rint(centers), 0, 255).astype(np.uint8)
+    alpha_values = small[:, :, 3][fg].astype(np.float32)
+    alpha_medians = np.zeros(k, dtype=np.float32)
+    for color_id in range(k):
+        color_alpha = alpha_values[labels_fg.flatten() == color_id]
+        if len(color_alpha):
+            # Ignore anti-aliased edge pixels when estimating the source fill opacity.
+            solid_alpha = color_alpha[color_alpha >= 160]
+            alpha_medians[color_id] = float(np.median(solid_alpha if len(solid_alpha) else color_alpha)) / 255.0
     counts = np.bincount(labels_fg.flatten(), minlength=k)
     order = np.argsort(-counts)
 
@@ -426,7 +518,9 @@ def _trace_crop_to_paths(
     paths: List[str] = []
     for cid in order:
         mask = (label_map == cid).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        # TC89 retains more meaningful curvature samples than SIMPLE, while a
+        # tighter adaptive epsilon avoids flattening rounded logo corners/details.
+        contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_KCOS)
         if not contours:
             continue
         c_rgb = centers_u8[cid]
@@ -435,7 +529,8 @@ def _trace_crop_to_paths(
         for cnt in contours:
             if abs(cv2.contourArea(cnt)) < 3.0:
                 continue
-            eps = max(0.45, 0.0025 * cv2.arcLength(cnt, True))
+            perimeter = cv2.arcLength(cnt, True)
+            eps = max(0.25, min(1.0, 0.0015 * perimeter))
             approx = cv2.approxPolyDP(cnt, eps, True)
             if len(approx) < 3:
                 continue
@@ -446,7 +541,9 @@ def _trace_crop_to_paths(
             seg.append("Z")
             d_cmds.append(" ".join(seg))
         if d_cmds:
-            paths.append(f'<path fill="{fill_hex}" fill-rule="evenodd" d="{" ".join(d_cmds)}"/>')
+            opacity = float(np.clip(alpha_medians[cid], 0.0, 1.0))
+            opacity_attr = f' fill-opacity="{opacity:.4f}"' if opacity < 0.999 else ""
+            paths.append(f'<path fill="{fill_hex}"{opacity_attr} fill-rule="evenodd" d="{" ".join(d_cmds)}"/>')
     return paths
 
 
@@ -919,10 +1016,22 @@ def decompose_raster_to_editable_svg(
     options = options or ConversionOptions()
     mode = (mode or "flow").lower()
 
+    # Retain alpha from source images (PNG/WebP/TIFF/GIF). PDF page renders are
+    # still RGB and cannot reveal transparency that was already flattened upstream.
+    source_rgba = img.convert("RGBA")
+    source_alpha = np.asarray(source_rgba.getchannel("A"), dtype=np.uint8)
+    has_source_transparency = bool(np.any(source_alpha < 255))
+
     info = analyze_raster_typography(img, page_w, page_h, options=options, run_ocr=True)
     arr_rgb: np.ndarray = info["arr_rgb"]
     img_w: int = info["img_w"]
     img_h: int = info["img_h"]
+    if source_alpha.shape != (img_h, img_w):
+        source_alpha = np.asarray(
+            source_rgba.getchannel("A").resize((img_w, img_h), Image.Resampling.LANCZOS),
+            dtype=np.uint8,
+        )
+        has_source_transparency = bool(np.any(source_alpha < 255))
     sx: float = info["sx"]
     sy: float = info["sy"]
     edge_bg: str = info["edge_bg"]
@@ -1148,6 +1257,7 @@ def decompose_raster_to_editable_svg(
     # Layer 2: Decorative Borders, Crests, Seals, Logos & Signature Artwork
     # -------------------------------------------------------------------------
     layer2_artwork: List[str] = []
+    artwork_gradient_defs: List[str] = []
     artwork_erase_mask = np.zeros((img_h, img_w), dtype=np.uint8)
 
     # Separate crisp foreground artwork (>34 delta vs background) from soft watermarks/guilloche texture (8..32 delta)
@@ -1176,6 +1286,14 @@ def decompose_raster_to_editable_svg(
             255,
             0,
         ).astype(np.uint8)
+        if has_source_transparency:
+            # Segmentation identifies the object silhouette; source alpha supplies
+            # its actual per-pixel opacity, including partially transparent edges.
+            comp_alpha = (
+                comp_alpha.astype(np.uint16)
+                * source_alpha[by : by + bh, bx : bx + bw].astype(np.uint16)
+                // 255
+            ).astype(np.uint8)
         # Skip faint sparse scatter (likely faint watermark stroke remnants that belong in Layer 1)
         sub_dists = bg_dist[by : by + bh, bx : bx + bw][comp_alpha > 0]
         if len(sub_dists) == 0 or float(np.median(sub_dists)) < 42.0:
@@ -1186,16 +1304,22 @@ def decompose_raster_to_editable_svg(
         comp_mask_full[by : by + bh, bx : bx + bw] = comp_alpha
         artwork_erase_mask = np.maximum(artwork_erase_mask, cv2.dilate(comp_mask_full, np.ones((3, 3), np.uint8), iterations=1))
 
-        # Keep crisp interior core pixels at 255 alpha while only feathering 1px outer border
-        soft_alpha = cv2.GaussianBlur(comp_alpha, (3, 3), 0)
-        eroded_art = cv2.erode(comp_alpha, np.ones((3, 3), np.uint8), iterations=1)
-        comp_alpha = np.where(eroded_art > 0, 255, soft_alpha).astype(np.uint8)
+        # For opaque sources, feather only the silhouette edge. For RGBA sources,
+        # retain source opacity exactly rather than forcing interior pixels to 255.
+        if not has_source_transparency:
+            soft_alpha = cv2.GaussianBlur(comp_alpha, (3, 3), 0)
+            eroded_art = cv2.erode(comp_alpha, np.ones((3, 3), np.uint8), iterations=1)
+            comp_alpha = np.where(eroded_art > 0, 255, soft_alpha).astype(np.uint8)
         crop_rgb = work_rgb[by : by + bh, bx : bx + bw]
         crop_rgba = np.dstack([crop_rgb, comp_alpha])
 
         ox_pt, oy_pt, ow_pt, oh_pt = bx * sx, by * sy, bw * sx, bh * sy
         if mode == "ocr":
-            for p_el in _trace_crop_to_paths(crop_rgba, ox_pt, oy_pt, ow_pt, oh_pt):
+            for p_el in _trace_crop_to_paths(
+                crop_rgba, ox_pt, oy_pt, ow_pt, oh_pt,
+                gradient_defs=artwork_gradient_defs,
+                gradient_id=f"Artwork_Gradient_{idx + 1}",
+            ):
                 layer2_artwork.append(f"    {p_el}")
         else:
             uri = _rgba_crop_to_data_uri(crop_rgba)
@@ -1210,20 +1334,28 @@ def decompose_raster_to_editable_svg(
     layer1_bg: List[str] = []
     edge_bg_out = apply_color_override(edge_bg, options.color_overrides) or edge_bg
     if options.preserve_background:
-        layer1_bg.append(
-            f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg_out}"/>'
-        )
-        # Inpaint ONLY extracted text strokes, vector shapes, and Layer 2 foreground artwork -> preserves 100% of
-        # subtle guilloche paper security pattern + unclipped diagonal 'SAMPLE ONLY' watermarks!
+        if not has_source_transparency:
+            layer1_bg.append(
+                f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="{edge_bg_out}"/>'
+            )
+        # Remove extracted foreground objects from the background image while preserving
+        # its original alpha channel. This avoids flattening transparent PNG/WebP canvases.
         remove_mask = np.maximum(text_ink_mask, np.maximum(geom_erase_mask, artwork_erase_mask))
         bg_only_bgr = cv2.cvtColor(arr_rgb, cv2.COLOR_RGB2BGR)
         if np.any(remove_mask > 0):
             bg_only_bgr = cv2.inpaint(bg_only_bgr, remove_mask, 3, cv2.INPAINT_TELEA)
         bg_only_rgb = cv2.cvtColor(bg_only_bgr, cv2.COLOR_BGR2RGB)
-        # Only embed raster watermark/pattern image if there is genuine subtle pattern/watermark detail beyond flat edge_bg
         bg_delta = np.linalg.norm(bg_only_rgb.astype(np.int16) - bg_rgb, axis=2)
-        if float(np.percentile(bg_delta, 95)) > 3.5:
-            pil_bg = Image.fromarray(bg_only_rgb, mode="RGB")
+        if has_source_transparency:
+            bg_alpha = source_alpha.copy()
+            bg_alpha[remove_mask > 0] = 0
+            visible_delta = bg_delta[bg_alpha > 0]
+            has_background_detail = visible_delta.size > 0 and float(np.percentile(visible_delta, 95)) > 3.5
+            pil_bg = Image.fromarray(np.dstack([bg_only_rgb, bg_alpha]), mode="RGBA") if has_background_detail else None
+        else:
+            has_background_detail = float(np.percentile(bg_delta, 95)) > 3.5
+            pil_bg = Image.fromarray(bg_only_rgb, mode="RGB") if has_background_detail else None
+        if pil_bg is not None:
             buf_bg = io.BytesIO()
             pil_bg.save(buf_bg, format="PNG")
             b64_bg = base64.b64encode(buf_bg.getvalue()).decode("ascii")
@@ -1231,7 +1363,7 @@ def decompose_raster_to_editable_svg(
                 f'    <image id="Security_Pattern_And_Watermarks" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" '
                 f'xlink:href="data:image/png;base64,{b64_bg}"/>'
             )
-    else:
+    elif not has_source_transparency:
         layer1_bg.append(
             f'    <rect id="Page_Background" x="0" y="0" width="{page_w:.2f}" height="{page_h:.2f}" fill="#FFFFFF"/>'
         )
@@ -1284,6 +1416,7 @@ def decompose_raster_to_editable_svg(
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
         f'version="1.1" width="{page_w:.2f}" height="{page_h:.2f}" viewBox="0 0 {page_w:.2f} {page_h:.2f}">',
+        *(['  <defs>', *[f'    {definition}' for definition in artwork_gradient_defs], '  </defs>'] if artwork_gradient_defs else []),
         '  <g id="Layer_1_Background_And_Watermarks">',
         *layer1_bg,
         '  </g>',
@@ -1303,87 +1436,77 @@ def decompose_raster_to_editable_svg(
 
 def normalize_svg_to_coreldraw_layers(svg_text: str) -> str:
     """
-    Organize any SVG (e.g. from native vector PDF / DOCX / PPTX -> SVG) into the standardized
-    4 CorelDRAW-compatible <g> layers ordered bottom-to-top while preserving <defs> and coordinates.
+    Add four convenient top-level layers without flattening source SVG groups.
+    Keeping each original <g> intact preserves transforms, opacity, clipping,
+    masks, filters, blend modes and inherited styles on the correct descendants.
     """
-    if 'id="Layer_4_Editable_Text"' in svg_text:
+    layer_ids = (
+        "Layer_1_Background_And_Watermarks",
+        "Layer_2_Borders_And_Artwork",
+        "Layer_3_Shapes_And_Lines",
+        "Layer_4_Editable_Text",
+    )
+    if all(f'id="{layer_id}"' in svg_text for layer_id in layer_ids):
         return svg_text
-
     try:
         SVG_NS = "http://www.w3.org/2000/svg"
-        XLINK_NS = "http://www.w3.org/1999/xlink"
         ET.register_namespace("", SVG_NS)
-        ET.register_namespace("xlink", XLINK_NS)
-
+        ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
         root = ET.fromstring(svg_text)
-        defs_elems: List[ET.Element] = []
-        layer1: List[ET.Element] = []
-        layer2: List[ET.Element] = []
-        layer3: List[ET.Element] = []
-        layer4: List[ET.Element] = []
+        layers: Dict[str, List[ET.Element]] = {layer_id: [] for layer_id in layer_ids}
+        metadata: List[ET.Element] = []
 
-        def _local_tag(el: ET.Element) -> str:
+        def local_tag(el: ET.Element) -> str:
             return el.tag.split("}", 1)[-1].lower()
 
-        def _classify(el: ET.Element, parent_tx: str = "") -> None:
-            tag = _local_tag(el)
-            tx_cur = el.get("transform", "")
-            combined_tx = f"{parent_tx} {tx_cur}".strip() if (parent_tx and tx_cur) else (tx_cur or parent_tx)
+        def descendants(el: ET.Element):
+            yield el
+            for child in list(el):
+                yield from descendants(child)
 
-            if tag in ("defs", "style", "title", "metadata"):
-                defs_elems.append(el)
-                return
+        def classify(el: ET.Element) -> str:
+            tag = local_tag(el)
+            eid = el.get("id", "")
+            if tag in ("defs", "style", "title", "metadata", "desc", "namedview"):
+                return "root"
+            nodes = list(descendants(el))
+            tags = {local_tag(node) for node in nodes}
+            ids = {node.get("id", "") for node in nodes}
             if tag == "g":
-                for child in list(el):
-                    _classify(child, combined_tx)
-                return
-
-            if combined_tx and not el.get("transform"):
-                el.set("transform", combined_tx)
-
+                if any(i.startswith(("Page_Background", "Security_", "Watermark_")) for i in ids):
+                    return layer_ids[0]
+                if tags <= {"g", "text", "tspan"} and "text" in tags:
+                    return layer_ids[3]
+                if tags & {"image", "path", "use"}:
+                    return layer_ids[1]
+                if tags & {"rect", "circle", "ellipse", "line", "polyline", "polygon"}:
+                    return layer_ids[2]
+                return layer_ids[1]
             if tag in ("text", "tspan"):
-                layer4.append(el)
-            elif tag == "image":
-                # Full-page background images -> Layer 1, artwork objects -> Layer 2
-                w_attr = el.get("width", "")
-                if "%" in w_attr or el.get("id", "").startswith(("Page_", "Security_", "Watermark_")):
-                    layer1.append(el)
-                else:
-                    layer2.append(el)
-            elif tag in ("rect", "circle", "ellipse", "line", "polyline", "polygon"):
-                eid = el.get("id", "")
-                if eid.startswith("Page_Background"):
-                    layer1.append(el)
-                else:
-                    layer3.append(el)
-            elif tag == "path":
-                d_str = el.get("d", "")
-                fill_val = (el.get("fill") or "").lower()
-                # Heuristic: very short rect-like or thin stroked paths -> shapes (Layer 3), rich fills/artwork -> Layer 2
-                if len(d_str) > 220 and fill_val not in ("none", ""):
-                    layer2.append(el)
-                else:
-                    layer3.append(el)
-            else:
-                layer3.append(el)
+                return layer_ids[3]
+            if tag == "image":
+                return layer_ids[0] if eid.startswith(("Page_", "Security_", "Watermark_")) else layer_ids[1]
+            if tag in ("rect", "circle", "ellipse", "line", "polyline", "polygon"):
+                return layer_ids[0] if eid.startswith("Page_Background") else layer_ids[2]
+            if tag == "path":
+                d = el.get("d", "")
+                fill = (el.get("fill") or "").strip().lower()
+                return layer_ids[1] if len(d) > 220 and fill not in ("", "none") else layer_ids[2]
+            return layer_ids[1]
 
         for child in list(root):
-            _classify(child)
             root.remove(child)
-
-        for d in defs_elems:
-            root.append(d)
-
-        for lid, items in (
-            ("Layer_1_Background_And_Watermarks", layer1),
-            ("Layer_2_Borders_And_Artwork", layer2),
-            ("Layer_3_Shapes_And_Lines", layer3),
-            ("Layer_4_Editable_Text", layer4),
-        ):
-            g = ET.SubElement(root, f"{{{SVG_NS}}}g", {"id": lid})
-            for item in items:
-                g.append(item)
-
+            target = classify(child)
+            if target == "root":
+                metadata.append(child)
+            else:
+                layers[target].append(child)
+        for item in metadata:
+            root.append(item)
+        for layer_id in layer_ids:
+            group = ET.SubElement(root, f"{{{SVG_NS}}}g", {"id": layer_id})
+            for item in layers[layer_id]:
+                group.append(item)
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
-    except Exception:
+    except (ET.ParseError, TypeError, ValueError):
         return svg_text

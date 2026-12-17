@@ -19,6 +19,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.converters.design_formats import pdf_to_svg
 from app.converters.forward import convert_to_pdf
 from app.converters.inspector import inspect_document
 from app.converters.reverse import convert_pdf_to_doc
@@ -1246,3 +1247,860 @@ def test_large_65page_svg_previews_no_stacking_lazy_and_fast_open_in(tmp_path: P
         p_full.close()
     finally:
         client.delete(f"/api/history/{jid}")
+
+
+def test_svg_layer_normalization_preserves_nested_group_properties():
+    """SVG organization must not flatten groups or discard transforms/clipping/styles."""
+    import xml.etree.ElementTree as ET
+    from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
+
+    source = """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"
+        viewBox="0 0 100 100">
+      <defs><clipPath id="clip"><rect width="50" height="50"/></clipPath></defs>
+      <g id="source" transform="translate(10 20)" opacity="0.5" clip-path="url(#clip)">
+        <g id="nested" transform="scale(2)">
+          <path id="shape" d="M0 0 L10 0 L10 10 Z" fill="red"/>
+        </g>
+        <text x="2" y="12">Hello</text>
+      </g>
+    </svg>"""
+    result = normalize_svg_to_coreldraw_layers(source)
+    root = ET.fromstring(result)
+    ns = "{http://www.w3.org/2000/svg}"
+    artwork = root.find(f".//{ns}g[@id='Layer_2_Borders_And_Artwork']")
+    source_group = artwork.find(f"{ns}g")
+    assert source_group is not None
+    assert source_group.get("transform") == "translate(10 20)"
+    assert source_group.get("opacity") == "0.5"
+    assert source_group.get("clip-path") == "url(#clip)"
+    nested = source_group.find(f"{ns}g")
+    assert nested is not None and nested.get("transform") == "scale(2)"
+    assert root.find(f".//{ns}defs") is not None
+    assert root.find(f".//{ns}text") is not None
+    assert root.find(f".//{ns}path[@id='shape']") is not None
+
+
+def test_svg_layer_normalization_is_idempotent():
+    from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
+
+    source = '<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="2">Editable</text></svg>'
+    once = normalize_svg_to_coreldraw_layers(source)
+    twice = normalize_svg_to_coreldraw_layers(once)
+    assert twice == once
+
+
+def test_svg_raster_tracer_keeps_monochrome_artwork_single_color_and_repeatable():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (96, 96), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((12, 12, 84, 84), fill=(20, 20, 20, 255))
+    draw.ellipse((34, 34, 62, 62), fill=(255, 255, 255, 0))
+    rgba = np.asarray(image)
+    first = _trace_crop_to_paths(rgba, 0, 0, 96, 96)
+    second = _trace_crop_to_paths(rgba, 0, 0, 96, 96)
+    assert first
+    assert first == second
+    assert len(first) == 1
+    assert 'fill="#141414"' in first[0]
+    assert 'fill-rule="evenodd"' in first[0]
+
+
+def test_svg_raster_tracer_preserves_separate_flat_colors():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (100, 60), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((5, 5, 44, 54), fill=(220, 20, 30, 255))
+    draw.rectangle((55, 5, 94, 54), fill=(20, 60, 220, 255))
+    paths = _trace_crop_to_paths(np.asarray(image), 0, 0, 100, 60)
+    fills = {part.split('fill="', 1)[1].split('"', 1)[0] for part in paths}
+    assert "#DC141E" in fills
+    assert "#143CDC" in fills
+
+
+def test_svg_raster_tracer_retains_curved_contour_detail():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (180, 140), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((18, 12, 162, 132), fill=(30, 90, 180, 255))
+    paths = _trace_crop_to_paths(np.asarray(image), 0, 0, 180, 140)
+    assert paths
+    # A rounded contour should retain many points, not collapse into a rough polygon.
+    line_points = sum(path.count(" L ") for path in paths)
+    assert line_points >= 12, f"curve was oversimplified to {line_points} line segments"
+
+
+def test_svg_raster_tracer_preserves_uniform_semitransparency():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (100, 80), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((10, 10, 90, 70), fill=(30, 120, 210, 128))
+    paths = _trace_crop_to_paths(np.asarray(image), 0, 0, 100, 80)
+    assert paths
+    assert any('fill-opacity="0.5020"' in path for path in paths), paths
+    assert all('fill-opacity=' not in path for path in _trace_crop_to_paths(
+        np.asarray(Image.new("RGBA", (100, 80), (30, 120, 210, 255))), 0, 0, 100, 80
+    ) if path)
+
+
+
+def test_raster_svg_preserves_smooth_linear_gradient_as_editable_fill():
+    import numpy as np
+    from app.converters.vector_tracer import decompose_raster_to_editable_svg
+
+    height, width = 420, 520
+    pixels = np.full((height, width, 3), 255, dtype=np.uint8)
+    for x in range(100, 420):
+        t = (x - 100) / 319
+        pixels[110:310, x, :] = [
+            int(230 * (1 - t) + 20 * t),
+            int(40 + 150 * t),
+            int(60 + 80 * t),
+        ]
+
+    svg = decompose_raster_to_editable_svg(
+        Image.fromarray(pixels),
+        520,
+        420,
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=False),
+    )
+    assert "<linearGradient" in svg
+    assert 'fill="url(#Artwork_Gradient_' in svg
+    assert svg.count("<stop ") >= 5
+
+
+def test_raster_svg_keeps_flat_colour_artwork_as_solid_fill():
+    import numpy as np
+    from app.converters.vector_tracer import decompose_raster_to_editable_svg
+
+    pixels = np.full((420, 520, 3), 255, dtype=np.uint8)
+    pixels[110:310, 100:420, :] = [20, 80, 180]
+    svg = decompose_raster_to_editable_svg(
+        Image.fromarray(pixels),
+        520,
+        420,
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=False),
+    )
+    assert "<linearGradient" not in svg
+    assert "fill=\"#1450B4\"" in svg or "fill=\"#1450B4\"".lower() in svg.lower()
+
+
+def test_uploaded_gradient_jpeg_exports_gradient_defs_in_complete_svg(tmp_path: Path):
+    """Exercise the upload-to-SVG route, not only the isolated colour-tracing helper."""
+    import numpy as np
+    from app.converters.reverse import convert_doc_to_doc
+
+    height, width = 480, 720
+    pixels = np.full((height, width, 3), 248, dtype=np.uint8)
+    for x in range(120, 600):
+        t = (x - 120) / 479
+        pixels[130:350, x, :] = [
+            int(235 * (1 - t) + 18 * t),
+            int(35 + 155 * t),
+            int(55 + 90 * t),
+        ]
+
+    source = tmp_path / "gradient_flyer.jpg"
+    Image.fromarray(pixels).save(source, quality=98)
+    output = tmp_path / "gradient_flyer.svg"
+    convert_doc_to_doc(
+        source,
+        output,
+        "svg",
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert "<svg" in svg
+    assert "<defs>" in svg and "<linearGradient" in svg
+    assert 'fill="url(#Artwork_Gradient_' in svg
+    assert 'id="Layer_2_Borders_And_Artwork"' in svg
+
+
+def test_transparent_png_upload_preserves_alpha_in_layered_svg(tmp_path: Path):
+    """Preserve real PNG transparency through image loading and complete SVG export."""
+    from PIL import Image, ImageDraw
+    from app.converters.design_formats import image_to_svg, _load_image_frames
+
+    source = tmp_path / "semi_transparent_logo.png"
+    image = Image.new("RGBA", (360, 260), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((65, 55, 295, 205), fill=(200, 24, 48, 128))
+    image.save(source)
+
+    frames = _load_image_frames(source)
+    assert frames[0].mode == "RGBA"
+    assert frames[0].getchannel("A").getextrema() == (0, 128)
+
+    output = tmp_path / "semi_transparent_logo.svg"
+    image_to_svg(
+        source,
+        output,
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=True),
+    )
+    svg = output.read_text(encoding="utf-8")
+    assert "<svg" in svg
+    assert 'id="Page_Background"' not in svg
+    assert 'id="Layer_2_Borders_And_Artwork"' in svg
+    assert 'fill-opacity="0.5020"' in svg or 'fill-opacity="0.502"' in svg
+
+
+def test_native_vector_pdf_exports_editable_paths_and_opacity(tmp_path: Path):
+    """Native PDF artwork must stay vector instead of passing through raster tracing."""
+    import fitz
+    from app.converters.design_formats import pdf_to_svg
+
+    source = tmp_path / "native_vector_artwork.pdf"
+    output = tmp_path / "native_vector_artwork.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=300)
+    page.draw_rect(
+        fitz.Rect(40, 40, 220, 180),
+        color=(0.1, 0.2, 0.8),
+        fill=(0.9, 0.1, 0.2),
+        fill_opacity=0.5,
+        width=2,
+    )
+    page.draw_circle(
+        fitz.Point(300, 120),
+        55,
+        color=(0.1, 0.6, 0.2),
+        fill=(0.1, 0.8, 0.3),
+        fill_opacity=1,
+    )
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert 'id="Layer_3_Shapes_And_Lines"' in svg
+    assert svg.count("<path") >= 2
+    assert "fill-opacity" in svg
+    assert "data:image/" not in svg
+
+
+def test_mixed_image_and_vector_pdf_preserves_native_overlays(tmp_path: Path):
+    """A scan-like background must not force overlaid PDF vectors through raster tracing."""
+    source = tmp_path / "mixed_image_vector.pdf"
+    output = tmp_path / "mixed_image_vector.svg"
+
+    background = Image.new("RGB", (800, 600), "white")
+    draw = ImageDraw.Draw(background)
+    for x in range(0, 800, 40):
+        draw.line((x, 0, x, 600), fill=(235, 238, 242), width=1)
+    for y in range(0, 600, 40):
+        draw.line((0, y, 800, y), fill=(235, 238, 242), width=1)
+    image_path = tmp_path / "background.png"
+    background.save(image_path)
+
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_image(page.rect, filename=str(image_path))
+    page.draw_rect(fitz.Rect(30, 30, 120, 100), color=(1, 0, 0), fill=(1, 0.8, 0.8))
+    page.draw_circle(fitz.Point(200, 80), 35, color=(0, 0, 1), fill=(0.7, 0.7, 1))
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert svg.count("<path") >= 2
+    assert "data:image/" in svg
+    assert 'id="Layer_3_Shapes_And_Lines"' in svg
+
+
+def test_native_pdf_svg_preserves_clipping_paths_and_opacity(tmp_path: Path):
+    """Native PDF clipping paths and shape opacity should remain editable in SVG."""
+    source = tmp_path / "clipped_vector.pdf"
+    output = tmp_path / "clipped_vector.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=300, height=200)
+    page.draw_rect(
+        fitz.Rect(20, 20, 180, 160),
+        color=(0.1, 0.2, 0.8),
+        fill=(0.9, 0.1, 0.2),
+        fill_opacity=0.45,
+    )
+
+    # Append a real PDF clipping path to the page content stream.
+    content_xrefs = page.get_contents()
+    assert content_xrefs
+    content_xref = content_xrefs[-1]
+    original_stream = doc.xref_stream(content_xref) or b""
+    doc.update_stream(
+        content_xref,
+        original_stream + b"\nq 40 40 90 90 re W n 0 0 1 rg 0 0 220 180 re f Q\n",
+    )
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert "<clipPath" in svg
+    assert 'clip-path="url(#clip_1)"' in svg
+    assert "fill-opacity" in svg
+
+
+def test_svg_layer_normalizer_preserves_effect_definitions_and_group_state():
+    """Layer wrapping must not detach masks, clips, opacity, or blend styling."""
+    from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
+
+    source_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" '
+        'viewBox="0 0 200 100">'
+        '<defs>'
+        '<clipPath id="clipA"><rect x="10" y="10" width="80" height="80"/></clipPath>'
+        '<mask id="maskA"><rect width="100%" height="100%" fill="white"/>'
+        '<circle cx="50" cy="50" r="15" fill="black"/></mask>'
+        '</defs>'
+        '<g id="outer" opacity="0.6" '
+        'style="isolation:isolate;mix-blend-mode:multiply" clip-path="url(#clipA)">'
+        '<g id="inner" mask="url(#maskA)">'
+        '<path d="M0 0 H100 V100 H0 Z" fill="#ff0000"/>'
+        '</g></g></svg>'
+    )
+
+    normalized = normalize_svg_to_coreldraw_layers(source_svg)
+    assert '<clipPath id="clipA"' in normalized
+    assert 'clip-path="url(#clipA)"' in normalized
+    assert '<mask id="maskA"' in normalized
+    assert 'mask="url(#maskA)"' in normalized
+    assert 'opacity="0.6"' in normalized
+    assert "mix-blend-mode:multiply" in normalized
+    assert "isolation:isolate" in normalized
+
+
+def test_native_pdf_transparency_group_exports_editable_children_and_alpha(tmp_path: Path):
+    """An isolated PDF transparency group should retain vector children and alpha."""
+    source = tmp_path / "transparency_group.pdf"
+    output = tmp_path / "transparency_group.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=300, height=200)
+
+    # Build a small Form XObject with a genuine PDF transparency group and
+    # a shared alpha graphics state, then invoke it from the page resources.
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        "<< /Type /ExtGState /ca 0.5 /CA 0.5 >>",
+    )
+    form = doc.get_new_xref()
+    doc.update_object(
+        form,
+        f"<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 300 200] "
+        f"/Resources << /ExtGState << /GS1 {graphics_state} 0 R >> >> "
+        f"/Group << /S /Transparency /I true /K false >> >>",
+    )
+    doc.update_stream(
+        form,
+        b"q /GS1 gs 1 0 0 rg 20 20 130 130 re f "
+        b"0 0 1 rg 80 50 130 130 re f Q",
+    )
+    doc.xref_set_key(
+        page.xref,
+        "Resources",
+        f"<< /XObject << /Fm1 {form} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(content, b"/Fm1 Do")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert svg.count("<path") >= 2
+    assert svg.count('fill-opacity=".5"') >= 2
+
+
+def test_native_pdf_image_soft_mask_is_preserved_in_svg(tmp_path: Path):
+    """PDF image soft masks should become SVG masks, not opaque flattened images."""
+    source = tmp_path / "image_soft_mask.pdf"
+    output = tmp_path / "image_soft_mask.svg"
+    rgb_path = tmp_path / "soft_mask_rgb.png"
+    alpha_path = tmp_path / "soft_mask_alpha.png"
+
+    rgb_image = Image.new("RGB", (160, 120), (230, 30, 30))
+    alpha_image = Image.new("L", (160, 120), 0)
+    ImageDraw.Draw(alpha_image).ellipse((10, 10, 150, 110), fill=128)
+    rgb_image.save(rgb_path)
+    alpha_image.save(alpha_path)
+
+    doc = fitz.open()
+    page = doc.new_page(width=320, height=240)
+    image_rect = fitz.Rect(40, 40, 280, 220)
+    page.insert_image(image_rect, filename=str(rgb_path))
+    page.insert_image(image_rect, filename=str(alpha_path))
+
+    image_refs = page.get_images(full=True)
+    assert len(image_refs) == 2
+    rgb_xref, alpha_xref = image_refs[0][0], image_refs[1][0]
+    doc.xref_set_key(rgb_xref, "SMask", f"{alpha_xref} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert "<mask id=" in svg
+    assert 'mask="url(#' in svg
+    # The soft-mask bitmap is embedded in the mask definition, while the
+    # original colour image remains a separate embedded SVG image.
+    assert svg.count("<image") >= 3
+    assert "data:image/png;base64" in svg
+
+
+def test_native_pdf_blend_mode_is_preserved_as_svg_style(tmp_path: Path):
+    """PDF blend modes should remain attached to their editable SVG artwork."""
+    source = tmp_path / "blend_mode.pdf"
+    output = tmp_path / "blend_mode.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        "<< /Type /ExtGState /BM /Multiply /ca 0.8 /CA 0.8 >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 130 120 re f "
+        b"/GS1 gs 0 0 1 rg 80 50 130 120 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert svg.count("<path") >= 2
+    assert "mix-blend-mode:multiply" in svg
+
+
+def test_native_pdf_luminosity_soft_mask_is_exported_as_luminance_mask(
+    tmp_path: Path,
+):
+    """PDF luminosity soft masks should retain their SVG luminance semantics."""
+    source = tmp_path / "luminosity_soft_mask.pdf"
+    output = tmp_path / "luminosity_soft_mask.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+
+    mask_form = doc.get_new_xref()
+    doc.update_object(
+        mask_form,
+        "<< /Type /XObject /Subtype /Form /FormType 1 "
+        "/BBox [0 0 160 140] "
+        "/Group << /S /Transparency /CS /DeviceGray >> >>",
+    )
+    doc.update_stream(
+        mask_form,
+        b"q 0.65 g 0 0 160 140 re f Q",
+    )
+    soft_mask = doc.get_new_xref()
+    doc.update_object(
+        soft_mask,
+        f"<< /S /Luminosity /G {mask_form} 0 R /BC [0.25] >>",
+    )
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 180 140 re f "
+        b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert '<mask id="mask_1" mask-type="luminance">' in svg
+    assert 'mask="url(#mask_1)"' in svg
+    assert 'fill="#a6a6a6"' in svg
+    assert 'fill="#404040"' in svg
+
+
+def test_native_pdf_luminosity_soft_mask_uses_default_black_backdrop(tmp_path: Path):
+    """An omitted PDF luminosity-mask /BC defaults to black in DeviceGray."""
+    source = tmp_path / "luminosity_soft_mask_default_bc.pdf"
+    output = tmp_path / "luminosity_soft_mask_default_bc.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+
+    mask_form = doc.get_new_xref()
+    doc.update_object(
+        mask_form,
+        "<< /Type /XObject /Subtype /Form /FormType 1 "
+        "/BBox [0 0 160 140] "
+        "/Group << /S /Transparency /CS /DeviceGray >> >>",
+    )
+    doc.update_stream(mask_form, b"q 0.65 g 0 0 160 140 re f Q")
+    soft_mask = doc.get_new_xref()
+    doc.update_object(
+        soft_mask,
+        f"<< /S /Luminosity /G {mask_form} 0 R >>",
+    )
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 180 140 re f "
+        b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert '<mask id="mask_1" mask-type="luminance">' in svg
+    assert 'mask="url(#mask_1)"' in svg
+    assert 'fill="#a6a6a6"' in svg
+    assert 'fill="#000000"' in svg
+
+
+def test_native_pdf_multiple_luminosity_masks_share_backdrop_safely(tmp_path: Path):
+    """Multiple masks can be patched together when their backdrop is identical."""
+    def export_two_masks(name: str, backdrop_values: tuple[str, str]):
+        source = tmp_path / f"{name}.pdf"
+        output = tmp_path / f"{name}.svg"
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=220)
+        graphics_states = []
+        for index, backdrop_value in enumerate(backdrop_values, start=1):
+            form = doc.get_new_xref()
+            doc.update_object(
+                form,
+                "<< /Type /XObject /Subtype /Form /FormType 1 "
+                "/BBox [0 0 120 160] "
+                "/Group << /S /Transparency /CS /DeviceGray >> >>",
+            )
+            doc.update_stream(
+                form,
+                f"q {0.35 * index} g 0 0 120 160 re f Q".encode(),
+            )
+            soft_mask = doc.get_new_xref()
+            doc.update_object(
+                soft_mask,
+                f"<< /S /Luminosity /G {form} 0 R /BC [{backdrop_value}] >>",
+            )
+            graphics_state = doc.get_new_xref()
+            doc.update_object(
+                graphics_state,
+                f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+            )
+            graphics_states.append(graphics_state)
+
+        resources = doc.get_new_xref()
+        doc.update_object(
+            resources,
+            f"<< /ExtGState << /GS1 {graphics_states[0]} 0 R "
+            f"/GS2 {graphics_states[1]} 0 R >> >>",
+        )
+        content_xref = doc.get_new_xref()
+        doc.update_object(content_xref, "<<>>")
+        doc.update_stream(
+            content_xref,
+            b"q 1 0 0 rg 10 20 150 170 re f /GS1 gs "
+            b"0 0 1 rg 10 20 150 170 re f Q "
+            b"q /GS2 gs 200 20 150 170 re f Q",
+        )
+        doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+        doc.xref_set_key(page.xref, "Contents", f"{content_xref} 0 R")
+        doc.save(source)
+        doc.close()
+
+        warnings = []
+        pdf_to_svg(
+            source,
+            output,
+            mode="exact",
+            options=ConversionOptions(auto_ocr=False),
+            warnings=warnings,
+        )
+        return output.read_text(encoding="utf-8"), warnings
+
+    same_svg, same_warnings = export_two_masks("same_backdrop_masks", ("0.2", "0.2"))
+    assert same_svg.count('mask-type="luminance"') == 2
+    assert same_svg.count('fill="#333333"') == 2
+    assert "<rect" in same_svg
+    assert not any("different backdrop colours" in warning for warning in same_warnings)
+
+    different_svg, different_warnings = export_two_masks(
+        "different_backdrop_masks", ("0.2", "0.8")
+    )
+    assert different_svg.count('mask-type="luminance"') == 2
+    assert different_svg.count('fill="white"') == 2
+    assert any("different backdrop colours" in warning for warning in different_warnings)
+
+
+
+def test_native_pdf_luminosity_masks_are_scoped_to_their_page(tmp_path: Path):
+    """Masks on another page must not affect the current page's backdrop."""
+    source = tmp_path / "page_scoped_luminosity_masks.pdf"
+    output = tmp_path / "page_scoped_luminosity_masks.svg"
+    doc = fitz.open()
+
+    for backdrop in (0.25, 0.75):
+        page = doc.new_page(width=240, height=180)
+        form = doc.get_new_xref()
+        doc.update_object(
+            form,
+            "<< /Type /XObject /Subtype /Form /FormType 1 "
+            "/BBox [0 0 160 140] "
+            "/Group << /S /Transparency /CS /DeviceGray >> >>",
+        )
+        doc.update_stream(form, b"q 0.65 g 0 0 160 140 re f Q")
+        soft_mask = doc.get_new_xref()
+        doc.update_object(
+            soft_mask,
+            f"<< /S /Luminosity /G {form} 0 R /BC [{backdrop}] >>",
+        )
+        graphics_state = doc.get_new_xref()
+        doc.update_object(
+            graphics_state,
+            f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+        )
+        resources = doc.get_new_xref()
+        doc.update_object(
+            resources,
+            f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+        )
+        content = doc.get_new_xref()
+        doc.update_object(content, "<<>>")
+        doc.update_stream(
+            content,
+            b"q 1 0 0 rg 20 20 180 140 re f "
+            b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+        )
+        doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+        doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert 'fill="#404040"' in svg
+    assert 'fill="#bfbfbf"' in svg
+    assert 'id="Page_1"' in svg
+    assert 'id="Page_2"' in svg
+
+
+
+def test_native_pdf_luminosity_mask_uses_inherited_page_resources(tmp_path: Path):
+    """A page should resolve soft masks inherited from its page-tree parent."""
+    source = tmp_path / "inherited_luminosity_resources.pdf"
+    output = tmp_path / "inherited_luminosity_resources.svg"
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+
+    form = doc.get_new_xref()
+    doc.update_object(
+        form,
+        "<< /Type /XObject /Subtype /Form /FormType 1 "
+        "/BBox [0 0 160 140] "
+        "/Group << /S /Transparency /CS /DeviceGray >> >>",
+    )
+    doc.update_stream(form, b"q 0.65 g 0 0 160 140 re f Q")
+    soft_mask = doc.get_new_xref()
+    doc.update_object(
+        soft_mask,
+        f"<< /S /Luminosity /G {form} 0 R /BC [0.4] >>",
+    )
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 180 140 re f "
+        b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", "null")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    pages_kind, pages_value = doc.xref_get_key(doc.pdf_catalog(), "Pages")
+    assert pages_kind == "xref"
+    pages_xref = int(pages_value.split()[0])
+    doc.xref_set_key(pages_xref, "Resources", f"{resources} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert '<mask id="mask_1" mask-type="luminance">' in svg
+    assert 'fill="#666666"' in svg
+
+
+
+def test_native_pdf_inline_luminosity_soft_mask_backdrop_is_preserved(tmp_path: Path):
+    """Inline ExtGState /SMask dictionaries should preserve their explicit /BC."""
+    source = tmp_path / "inline_luminosity_soft_mask.pdf"
+    output = tmp_path / "inline_luminosity_soft_mask.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+    mask_form = doc.get_new_xref()
+    doc.update_object(
+        mask_form,
+        "<< /Type /XObject /Subtype /Form /FormType 1 "
+        "/BBox [0 0 160 140] "
+        "/Group << /S /Transparency /CS /DeviceGray >> >>",
+    )
+    doc.update_stream(mask_form, b"q 0.65 g 0 0 160 140 re f Q")
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        f"<< /Type /ExtGState /SMask << /S /Luminosity "
+        f"/G {mask_form} 0 R /BC [0.4] >> >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 180 140 re f "
+        b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    warnings = []
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+        warnings=warnings,
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert '<mask id="mask_1" mask-type="luminance">' in svg
+    assert 'mask="url(#mask_1)"' in svg
+    assert 'fill="#a6a6a6"' in svg
+    assert 'fill="#666666"' in svg
+    assert not any("inline luminosity soft-mask" in warning for warning in warnings)
