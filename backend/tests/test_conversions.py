@@ -1652,3 +1652,45 @@ def test_native_pdf_transparency_group_exports_editable_children_and_alpha(tmp_p
     svg = output.read_text(encoding="utf-8")
     assert svg.count("<path") >= 2
     assert svg.count('fill-opacity=".5"') >= 2
+
+
+def test_native_pdf_image_soft_mask_is_preserved_in_svg(tmp_path: Path):
+    """PDF image soft masks should become SVG masks, not opaque flattened images."""
+    source = tmp_path / "image_soft_mask.pdf"
+    output = tmp_path / "image_soft_mask.svg"
+    rgb_path = tmp_path / "soft_mask_rgb.png"
+    alpha_path = tmp_path / "soft_mask_alpha.png"
+
+    rgb_image = Image.new("RGB", (160, 120), (230, 30, 30))
+    alpha_image = Image.new("L", (160, 120), 0)
+    ImageDraw.Draw(alpha_image).ellipse((10, 10, 150, 110), fill=128)
+    rgb_image.save(rgb_path)
+    alpha_image.save(alpha_path)
+
+    doc = fitz.open()
+    page = doc.new_page(width=320, height=240)
+    image_rect = fitz.Rect(40, 40, 280, 220)
+    page.insert_image(image_rect, filename=str(rgb_path))
+    page.insert_image(image_rect, filename=str(alpha_path))
+
+    image_refs = page.get_images(full=True)
+    assert len(image_refs) == 2
+    rgb_xref, alpha_xref = image_refs[0][0], image_refs[1][0]
+    doc.xref_set_key(rgb_xref, "SMask", f"{alpha_xref} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert "<mask id=" in svg
+    assert 'mask="url(#' in svg
+    # The soft-mask bitmap is embedded in the mask definition, while the
+    # original colour image remains a separate embedded SVG image.
+    assert svg.count("<image") >= 3
+    assert "data:image/png;base64" in svg
