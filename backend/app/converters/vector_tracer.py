@@ -437,7 +437,9 @@ def _trace_crop_to_paths(
     paths: List[str] = []
     for cid in order:
         mask = (label_map == cid).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        # TC89 retains more meaningful curvature samples than SIMPLE, while a
+        # tighter adaptive epsilon avoids flattening rounded logo corners/details.
+        contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_KCOS)
         if not contours:
             continue
         c_rgb = centers_u8[cid]
@@ -446,7 +448,8 @@ def _trace_crop_to_paths(
         for cnt in contours:
             if abs(cv2.contourArea(cnt)) < 3.0:
                 continue
-            eps = max(0.45, 0.0025 * cv2.arcLength(cnt, True))
+            perimeter = cv2.arcLength(cnt, True)
+            eps = max(0.25, min(1.0, 0.0015 * perimeter))
             approx = cv2.approxPolyDP(cnt, eps, True)
             if len(approx) < 3:
                 continue

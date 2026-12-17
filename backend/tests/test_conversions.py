@@ -1320,3 +1320,18 @@ def test_svg_raster_tracer_preserves_separate_flat_colors():
     fills = {part.split('fill="', 1)[1].split('"', 1)[0] for part in paths}
     assert "#DC141E" in fills
     assert "#143CDC" in fills
+
+
+def test_svg_raster_tracer_retains_curved_contour_detail():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (180, 140), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((18, 12, 162, 132), fill=(30, 90, 180, 255))
+    paths = _trace_crop_to_paths(np.asarray(image), 0, 0, 180, 140)
+    assert paths
+    # A rounded contour should retain many points, not collapse into a rough polygon.
+    line_points = sum(path.count(" L ") for path in paths)
+    assert line_points >= 12, f"curve was oversimplified to {line_points} line segments"
