@@ -1246,3 +1246,43 @@ def test_large_65page_svg_previews_no_stacking_lazy_and_fast_open_in(tmp_path: P
         p_full.close()
     finally:
         client.delete(f"/api/history/{jid}")
+
+
+def test_svg_layer_normalization_preserves_nested_group_properties():
+    """SVG organization must not flatten groups or discard transforms/clipping/styles."""
+    import xml.etree.ElementTree as ET
+    from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
+
+    source = """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"
+        viewBox="0 0 100 100">
+      <defs><clipPath id="clip"><rect width="50" height="50"/></clipPath></defs>
+      <g id="source" transform="translate(10 20)" opacity="0.5" clip-path="url(#clip)">
+        <g id="nested" transform="scale(2)">
+          <path id="shape" d="M0 0 L10 0 L10 10 Z" fill="red"/>
+        </g>
+        <text x="2" y="12">Hello</text>
+      </g>
+    </svg>"""
+    result = normalize_svg_to_coreldraw_layers(source)
+    root = ET.fromstring(result)
+    ns = "{http://www.w3.org/2000/svg}"
+    artwork = root.find(f".//{ns}g[@id='Layer_2_Borders_And_Artwork']")
+    source_group = artwork.find(f"{ns}g")
+    assert source_group is not None
+    assert source_group.get("transform") == "translate(10 20)"
+    assert source_group.get("opacity") == "0.5"
+    assert source_group.get("clip-path") == "url(#clip)"
+    nested = source_group.find(f"{ns}g")
+    assert nested is not None and nested.get("transform") == "scale(2)"
+    assert root.find(f".//{ns}defs") is not None
+    assert root.find(f".//{ns}text") is not None
+    assert root.find(f".//{ns}path[@id='shape']") is not None
+
+
+def test_svg_layer_normalization_is_idempotent():
+    from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
+
+    source = '<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="2">Editable</text></svg>'
+    once = normalize_svg_to_coreldraw_layers(source)
+    twice = normalize_svg_to_coreldraw_layers(once)
+    assert twice == once

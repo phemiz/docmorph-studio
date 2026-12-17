@@ -1303,87 +1303,77 @@ def decompose_raster_to_editable_svg(
 
 def normalize_svg_to_coreldraw_layers(svg_text: str) -> str:
     """
-    Organize any SVG (e.g. from native vector PDF / DOCX / PPTX -> SVG) into the standardized
-    4 CorelDRAW-compatible <g> layers ordered bottom-to-top while preserving <defs> and coordinates.
+    Add four convenient top-level layers without flattening source SVG groups.
+    Keeping each original <g> intact preserves transforms, opacity, clipping,
+    masks, filters, blend modes and inherited styles on the correct descendants.
     """
-    if 'id="Layer_4_Editable_Text"' in svg_text:
+    layer_ids = (
+        "Layer_1_Background_And_Watermarks",
+        "Layer_2_Borders_And_Artwork",
+        "Layer_3_Shapes_And_Lines",
+        "Layer_4_Editable_Text",
+    )
+    if all(f'id="{layer_id}"' in svg_text for layer_id in layer_ids):
         return svg_text
-
     try:
         SVG_NS = "http://www.w3.org/2000/svg"
-        XLINK_NS = "http://www.w3.org/1999/xlink"
         ET.register_namespace("", SVG_NS)
-        ET.register_namespace("xlink", XLINK_NS)
-
+        ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
         root = ET.fromstring(svg_text)
-        defs_elems: List[ET.Element] = []
-        layer1: List[ET.Element] = []
-        layer2: List[ET.Element] = []
-        layer3: List[ET.Element] = []
-        layer4: List[ET.Element] = []
+        layers: Dict[str, List[ET.Element]] = {layer_id: [] for layer_id in layer_ids}
+        metadata: List[ET.Element] = []
 
-        def _local_tag(el: ET.Element) -> str:
+        def local_tag(el: ET.Element) -> str:
             return el.tag.split("}", 1)[-1].lower()
 
-        def _classify(el: ET.Element, parent_tx: str = "") -> None:
-            tag = _local_tag(el)
-            tx_cur = el.get("transform", "")
-            combined_tx = f"{parent_tx} {tx_cur}".strip() if (parent_tx and tx_cur) else (tx_cur or parent_tx)
+        def descendants(el: ET.Element):
+            yield el
+            for child in list(el):
+                yield from descendants(child)
 
-            if tag in ("defs", "style", "title", "metadata"):
-                defs_elems.append(el)
-                return
+        def classify(el: ET.Element) -> str:
+            tag = local_tag(el)
+            eid = el.get("id", "")
+            if tag in ("defs", "style", "title", "metadata", "desc", "namedview"):
+                return "root"
+            nodes = list(descendants(el))
+            tags = {local_tag(node) for node in nodes}
+            ids = {node.get("id", "") for node in nodes}
             if tag == "g":
-                for child in list(el):
-                    _classify(child, combined_tx)
-                return
-
-            if combined_tx and not el.get("transform"):
-                el.set("transform", combined_tx)
-
+                if any(i.startswith(("Page_Background", "Security_", "Watermark_")) for i in ids):
+                    return layer_ids[0]
+                if tags <= {"g", "text", "tspan"} and "text" in tags:
+                    return layer_ids[3]
+                if tags & {"image", "path", "use"}:
+                    return layer_ids[1]
+                if tags & {"rect", "circle", "ellipse", "line", "polyline", "polygon"}:
+                    return layer_ids[2]
+                return layer_ids[1]
             if tag in ("text", "tspan"):
-                layer4.append(el)
-            elif tag == "image":
-                # Full-page background images -> Layer 1, artwork objects -> Layer 2
-                w_attr = el.get("width", "")
-                if "%" in w_attr or el.get("id", "").startswith(("Page_", "Security_", "Watermark_")):
-                    layer1.append(el)
-                else:
-                    layer2.append(el)
-            elif tag in ("rect", "circle", "ellipse", "line", "polyline", "polygon"):
-                eid = el.get("id", "")
-                if eid.startswith("Page_Background"):
-                    layer1.append(el)
-                else:
-                    layer3.append(el)
-            elif tag == "path":
-                d_str = el.get("d", "")
-                fill_val = (el.get("fill") or "").lower()
-                # Heuristic: very short rect-like or thin stroked paths -> shapes (Layer 3), rich fills/artwork -> Layer 2
-                if len(d_str) > 220 and fill_val not in ("none", ""):
-                    layer2.append(el)
-                else:
-                    layer3.append(el)
-            else:
-                layer3.append(el)
+                return layer_ids[3]
+            if tag == "image":
+                return layer_ids[0] if eid.startswith(("Page_", "Security_", "Watermark_")) else layer_ids[1]
+            if tag in ("rect", "circle", "ellipse", "line", "polyline", "polygon"):
+                return layer_ids[0] if eid.startswith("Page_Background") else layer_ids[2]
+            if tag == "path":
+                d = el.get("d", "")
+                fill = (el.get("fill") or "").strip().lower()
+                return layer_ids[1] if len(d) > 220 and fill not in ("", "none") else layer_ids[2]
+            return layer_ids[1]
 
         for child in list(root):
-            _classify(child)
             root.remove(child)
-
-        for d in defs_elems:
-            root.append(d)
-
-        for lid, items in (
-            ("Layer_1_Background_And_Watermarks", layer1),
-            ("Layer_2_Borders_And_Artwork", layer2),
-            ("Layer_3_Shapes_And_Lines", layer3),
-            ("Layer_4_Editable_Text", layer4),
-        ):
-            g = ET.SubElement(root, f"{{{SVG_NS}}}g", {"id": lid})
-            for item in items:
-                g.append(item)
-
+            target = classify(child)
+            if target == "root":
+                metadata.append(child)
+            else:
+                layers[target].append(child)
+        for item in metadata:
+            root.append(item)
+        for layer_id in layer_ids:
+            group = ET.SubElement(root, f"{{{SVG_NS}}}g", {"id": layer_id})
+            for item in layers[layer_id]:
+                group.append(item)
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
-    except Exception:
+    except (ET.ParseError, TypeError, ValueError):
         return svg_text
