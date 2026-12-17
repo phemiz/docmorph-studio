@@ -1286,3 +1286,37 @@ def test_svg_layer_normalization_is_idempotent():
     once = normalize_svg_to_coreldraw_layers(source)
     twice = normalize_svg_to_coreldraw_layers(once)
     assert twice == once
+
+
+def test_svg_raster_tracer_keeps_monochrome_artwork_single_color_and_repeatable():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (96, 96), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((12, 12, 84, 84), fill=(20, 20, 20, 255))
+    draw.ellipse((34, 34, 62, 62), fill=(255, 255, 255, 0))
+    rgba = np.asarray(image)
+    first = _trace_crop_to_paths(rgba, 0, 0, 96, 96)
+    second = _trace_crop_to_paths(rgba, 0, 0, 96, 96)
+    assert first
+    assert first == second
+    assert len(first) == 1
+    assert 'fill="#141414"' in first[0]
+    assert 'fill-rule="evenodd"' in first[0]
+
+
+def test_svg_raster_tracer_preserves_separate_flat_colors():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (100, 60), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((5, 5, 44, 54), fill=(220, 20, 30, 255))
+    draw.rectangle((55, 5, 94, 54), fill=(20, 60, 220, 255))
+    paths = _trace_crop_to_paths(np.asarray(image), 0, 0, 100, 60)
+    fills = {part.split('fill="', 1)[1].split('"', 1)[0] for part in paths}
+    assert "#DC141E" in fills
+    assert "#143CDC" in fills

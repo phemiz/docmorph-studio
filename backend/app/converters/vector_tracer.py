@@ -411,13 +411,24 @@ def _trace_crop_to_paths(
     if len(fg_pixels) < 12:
         return []
 
-    k = min(14, max(2, len(np.unique((fg_pixels // 28).astype(np.int32), axis=0))))
-    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 12, 1.5)
-    _, labels_fg, centers = cv2.kmeans(fg_pixels, k, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+    # Avoid forcing two colours onto genuinely monochrome artwork. The previous
+    # minimum of two clusters could create false colour fringes around simple logos.
+    unique_colors = len(np.unique((fg_pixels // 28).astype(np.int32), axis=0))
+    k = max(1, min(12, unique_colors, len(fg_pixels)))
+    if k == 1:
+        labels_fg = np.zeros((len(fg_pixels), 1), dtype=np.int32)
+        centers = np.mean(fg_pixels, axis=0, keepdims=True)
+    else:
+        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 0.8)
+        # Fixed seed makes exports repeatable: identical input produces identical palette/path grouping.
+        cv2.setRNGSeed(42)
+        _, labels_fg, centers = cv2.kmeans(
+            fg_pixels, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS
+        )
 
     label_map = np.full((th, tw), -1, dtype=np.int32)
     label_map[fg] = labels_fg.flatten()
-    centers_u8 = np.clip(centers, 0, 255).astype(np.uint8)
+    centers_u8 = np.clip(np.rint(centers), 0, 255).astype(np.uint8)
     counts = np.bincount(labels_fg.flatten(), minlength=k)
     order = np.argsort(-counts)
 
