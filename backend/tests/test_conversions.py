@@ -1797,3 +1797,4 @@ def test_native_pdf_luminosity_soft_mask_is_exported_as_luminance_mask(
     assert '<mask id="mask_1" mask-type="luminance">' in svg
     assert 'mask="url(#mask_1)"' in svg
     assert 'fill="#a6a6a6"' in svg
+    assert 'fill="#404040"' in svg
