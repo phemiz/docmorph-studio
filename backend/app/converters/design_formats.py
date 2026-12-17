@@ -640,6 +640,7 @@ def _apply_pdf_luminosity_mask_backdrop(
     svg_text: str,
     warnings: List[str],
     page_number: int,
+    page_xref: int,
 ) -> str:
     """Restore an explicit PDF /BC backdrop on a single unambiguous SVG luminosity mask.
 
@@ -650,8 +651,34 @@ def _apply_pdf_luminosity_mask_backdrop(
     """
     import re
 
+    # Walk only indirect objects reachable from this page's resource dictionary.
+    # Scanning the whole document incorrectly mixes masks from unrelated pages.
+    resource_kind, resource_value = doc.xref_get_key(page_xref, "Resources")
+    if resource_kind == "null":
+        return svg_text
+
+    pending = [
+        int(ref)
+        for ref in re.findall(r"(\d+)\s+\d+\s+R", resource_value)
+    ]
+    reachable: Set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current <= 0 or current in reachable or current >= doc.xref_length():
+            continue
+        reachable.add(current)
+        try:
+            object_text = doc.xref_object(current)
+        except Exception:
+            continue
+        pending.extend(
+            int(ref)
+            for ref in re.findall(r"(\d+)\s+\d+\s+R", object_text)
+            if int(ref) not in reachable
+        )
+
     luminosity_masks: List[Tuple[int, List[float], Optional[str]]] = []
-    for xref in range(1, doc.xref_length()):
+    for xref in sorted(reachable):
         kind, value = doc.xref_get_key(xref, "S")
         if kind != "name" or value != "/Luminosity":
             continue
@@ -902,7 +929,7 @@ def pdf_to_svg(
                 from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
                 raw_svg = page.get_svg_image(text_as_path=False)
                 raw_svg = _apply_pdf_luminosity_mask_backdrop(
-                    doc, raw_svg, warnings, idx + 1
+                    doc, raw_svg, warnings, idx + 1, page.xref
                 )
                 svg_text = normalize_svg_to_coreldraw_layers(raw_svg)
             page_svgs.append((pw, ph, svg_text))

@@ -1930,3 +1930,62 @@ def test_native_pdf_multiple_luminosity_masks_share_backdrop_safely(tmp_path: Pa
     assert different_svg.count('mask-type="luminance"') == 2
     assert different_svg.count('fill="white"') == 2
     assert any("different backdrop colours" in warning for warning in different_warnings)
+
+
+
+def test_native_pdf_luminosity_masks_are_scoped_to_their_page(tmp_path: Path):
+    """Masks on another page must not affect the current page's backdrop."""
+    source = tmp_path / "page_scoped_luminosity_masks.pdf"
+    output = tmp_path / "page_scoped_luminosity_masks.svg"
+    doc = fitz.open()
+
+    for backdrop in (0.25, 0.75):
+        page = doc.new_page(width=240, height=180)
+        form = doc.get_new_xref()
+        doc.update_object(
+            form,
+            "<< /Type /XObject /Subtype /Form /FormType 1 "
+            "/BBox [0 0 160 140] "
+            "/Group << /S /Transparency /CS /DeviceGray >> >>",
+        )
+        doc.update_stream(form, b"q 0.65 g 0 0 160 140 re f Q")
+        soft_mask = doc.get_new_xref()
+        doc.update_object(
+            soft_mask,
+            f"<< /S /Luminosity /G {form} 0 R /BC [{backdrop}] >>",
+        )
+        graphics_state = doc.get_new_xref()
+        doc.update_object(
+            graphics_state,
+            f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+        )
+        resources = doc.get_new_xref()
+        doc.update_object(
+            resources,
+            f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+        )
+        content = doc.get_new_xref()
+        doc.update_object(content, "<<>>")
+        doc.update_stream(
+            content,
+            b"q 1 0 0 rg 20 20 180 140 re f "
+            b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+        )
+        doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+        doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert 'fill="#404040"' in svg
+    assert 'fill="#bfbfbf"' in svg
+    assert 'id="Page_1"' in svg
+    assert 'id="Page_2"' in svg
