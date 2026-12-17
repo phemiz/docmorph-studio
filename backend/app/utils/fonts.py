@@ -1,7 +1,12 @@
 from __future__ import annotations
 import os
 import re
-import winreg
+import sys
+
+try:
+    import winreg  # Available only on Windows.
+except ImportError:  # Linux and other non-Windows platforms
+    winreg = None
 from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -168,45 +173,56 @@ def get_installed_windows_fonts() -> Dict[str, str]:
     """
     fonts: Dict[str, str] = {}
 
-    reg_paths = [
-        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
-        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
+    # Read the Windows font registry only when running on Windows.
+    if winreg is not None:
+        reg_paths = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"),
+        ]
+        for hive, subkey in reg_paths:
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    count = winreg.QueryInfoKey(key)[1]
+                    for i in range(count):
+                        try:
+                            val_name, _, _ = winreg.EnumValue(key, i)
+                            clean = re.sub(r"\s*\((TrueType|OpenType|All res|Type 1)\)\s*$", "", val_name, flags=re.I)
+                            for part in clean.split("&"):
+                                part = part.strip()
+                                if not part:
+                                    continue
+                                family, _ = normalize_font_family(part)
+                                if family:
+                                    fonts.setdefault(family.lower(), family)
+                                fonts.setdefault(part.lower(), part)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    # Scan platform font directories. Linux containers do not have a Windows registry.
+    font_dirs = [WINDOWS_FONTS_DIR] if winreg is not None else [
+        Path("/usr/share/fonts"),
+        Path("/usr/local/share/fonts"),
+        Path.home() / ".fonts",
+        Path.home() / ".local" / "share" / "fonts",
     ]
-    for hive, subkey in reg_paths:
-        try:
-            with winreg.OpenKey(hive, subkey) as key:
-                count = winreg.QueryInfoKey(key)[1]
-                for i in range(count):
-                    try:
-                        val_name, _, _ = winreg.EnumValue(key, i)
-                        # Clean "Calibri Bold (TrueType)" -> "Calibri"
-                        clean = re.sub(r"\s*\((TrueType|OpenType|All res|Type 1)\)\s*$", "", val_name, flags=re.I)
-                        # Split "&" multi-font entries like "Cambria & Cambria Math"
-                        for part in clean.split("&"):
-                            part = part.strip()
-                            if not part:
-                                continue
-                            family, _ = normalize_font_family(part)
-                            if family:
-                                fonts.setdefault(family.lower(), family)
-                            fonts.setdefault(part.lower(), part)
-                    except OSError:
-                        continue
-        except OSError:
-            continue
+    for font_dir in font_dirs:
+        if font_dir.exists():
+            try:
+                font_files = font_dir.rglob("*") if winreg is None else font_dir.iterdir()
+                for font_file in font_files:
+                    if font_file.is_file() and font_file.suffix.lower() in {".ttf", ".otf", ".ttc"}:
+                        family, _ = normalize_font_family(font_file.stem)
+                        if family and len(family) > 2:
+                            fonts.setdefault(family.lower(), family)
+            except OSError:
+                continue
 
-    # Also check font files in C:\Windows\Fonts if registry missed anything
-    if WINDOWS_FONTS_DIR.exists():
-        for f in WINDOWS_FONTS_DIR.iterdir():
-            if f.suffix.lower() in {".ttf", ".otf", ".ttc"}:
-                stem = f.stem
-                family, _ = normalize_font_family(stem)
-                if family and len(family) > 2:
-                    fonts.setdefault(family.lower(), family)
-
-    # Ensure core Windows fonts exist if present
-    for core in ["Arial", "Calibri", "Cambria", "Consolas", "Courier New", "Georgia", "Segoe UI", "Tahoma", "Times New Roman", "Trebuchet MS", "Verdana"]:
-        fonts.setdefault(core.lower(), core)
+    # Preserve the Windows font aliases for Windows desktop builds only.
+    if winreg is not None:
+        for core in ["Arial", "Calibri", "Cambria", "Consolas", "Courier New", "Georgia", "Segoe UI", "Tahoma", "Times New Roman", "Trebuchet MS", "Verdana"]:
+            fonts.setdefault(core.lower(), core)
 
     return fonts
 
