@@ -398,6 +398,15 @@ def prepare_open_in_export(
             dest_pdf = dest_dir / f"{safe_stem}_edit.pdf"
             if out_ext == "pdf":
                 page_count = _ensure_pdf14_mediabox_cropbox(out_path, dest_pdf, page_range=options.page_range)
+            elif (
+                not has_live_edits
+                and src_path is not None
+                and src_path.exists()
+                and src_ext == "pdf"
+            ):
+                # Preserve the original PDF when opening a PDF-origin job in a PDF editor.
+                # Re-exporting the intermediate DOCX can introduce pagination drift or blank pages.
+                page_count = _ensure_pdf14_mediabox_cropbox(src_path, dest_pdf, page_range=options.page_range)
             elif out_ext == "svg":
                 if (
                     not has_live_edits
@@ -516,7 +525,30 @@ def prepare_open_in_export(
                     zf.write(str(png_p), arcname=png_p.name)
             return exported_pngs[0], exported_pngs, zip_path, "zip", len(exported_pngs)
 
-        # 5. Direct Passthrough (system_default / boxy_svg / xlsx / psd single-layer)
+        # 5. Genuine SVG export for Boxy SVG (never relabel a DOCX/PDF as .svg).
+        if target_fmt == "svg":
+            dest_svg = dest_dir / f"{safe_stem}_edit.svg"
+            if (
+                not has_live_edits
+                and src_path is not None
+                and src_path.exists()
+                and src_ext == "pdf"
+            ):
+                bridge_pdf = src_path
+            else:
+                bridge_pdf = tmpdir_p / f"{safe_stem}_svg_bridge.pdf"
+                bridge_opts = options.model_copy(update={"page_range": ""})
+                convert_to_pdf(out_path, bridge_pdf, options=bridge_opts)
+
+            from app.converters.design_formats import pdf_to_svg
+
+            pdf_to_svg(bridge_pdf, dest_svg, mode="exact", options=options, warnings=[])
+            page_count = len(_split_svg_page_fragments(dest_svg))
+            if not dest_svg.exists() or dest_svg.stat().st_size == 0:
+                raise RuntimeError("SVG export failed: no SVG artwork was generated.")
+            return dest_svg, [dest_svg], dest_svg, "svg", max(1, page_count)
+
+        # 6. Direct Passthrough (system_default / xlsx / psd single-layer)
         dest_file = dest_dir / f"{safe_stem}_edit.{target_fmt}"
         if target_fmt == out_ext:
             shutil.copy2(str(out_path), str(dest_file))

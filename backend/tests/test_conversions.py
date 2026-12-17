@@ -1246,3 +1246,51 @@ def test_large_65page_svg_previews_no_stacking_lazy_and_fast_open_in(tmp_path: P
         p_full.close()
     finally:
         client.delete(f"/api/history/{jid}")
+
+
+def test_open_in_uses_real_svg_and_original_pdf_for_pdf_origin_jobs(tmp_path: Path):
+    from app.converters.open_in_export import prepare_open_in_export
+
+    source_pdf = tmp_path / "source.pdf"
+    source_doc = fitz.open()
+    page = source_doc.new_page()
+    page.insert_text((72, 90), "OPEN_IN_SOURCE_PDF_MARKER", fontsize=18)
+    source_doc.save(str(source_pdf))
+    source_doc.close()
+
+    converted_docx = tmp_path / "converted.docx"
+    doc = Document()
+    doc.add_paragraph("Intermediate DOCX output")
+    doc.save(str(converted_docx))
+
+    # Canva requires PDF: keep the original one-page PDF instead of reflowing
+    # the intermediate DOCX into a potentially different page count.
+    canva_path, _, _, canva_ext, canva_pages = prepare_open_in_export(
+        src_path=source_pdf,
+        out_path=converted_docx,
+        orig_filename="source.docx",
+        app_id="canva",
+        dest_dir=tmp_path / "canva",
+        options=ConversionOptions(),
+    )
+    assert canva_ext == "pdf"
+    assert canva_pages == 1
+    canva_doc = fitz.open(str(canva_path))
+    assert len(canva_doc) == 1
+    assert "OPEN_IN_SOURCE_PDF_MARKER" in canva_doc[0].get_text()
+    canva_doc.close()
+
+    # Boxy SVG requires actual SVG markup, not DOCX bytes renamed with .svg.
+    svg_path, _, _, svg_ext, svg_pages = prepare_open_in_export(
+        src_path=source_pdf,
+        out_path=converted_docx,
+        orig_filename="source.docx",
+        app_id="boxy_svg",
+        dest_dir=tmp_path / "boxy",
+        options=ConversionOptions(),
+    )
+    assert svg_ext == "svg"
+    assert svg_pages == 1
+    svg_text = svg_path.read_text(encoding="utf-8")
+    assert "<svg" in svg_text
+    assert "OPEN_IN_SOURCE_PDF_MARKER" in svg_text
