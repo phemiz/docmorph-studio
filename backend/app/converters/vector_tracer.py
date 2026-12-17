@@ -392,6 +392,8 @@ def _trace_crop_to_paths(
     y_off_pt: float,
     w_pt: float,
     h_pt: float,
+    gradient_defs: Optional[List[str]] = None,
+    gradient_id: Optional[str] = None,
 ) -> List[str]:
     """Trace an RGBA graphic object crop into standalone SVG <path> elements."""
     ch, cw = crop_rgba.shape[:2]
@@ -410,6 +412,77 @@ def _trace_crop_to_paths(
     fg_pixels = small[:, :, :3][fg].astype(np.float32)
     if len(fg_pixels) < 12:
         return []
+
+    # Detect only clean, approximately linear one-axis gradients. Complex or
+    # multi-directional colour fields continue through the palette tracer.
+    gradient_axis = None
+    gradient_samples = []
+    gradient_score = 0.0
+    if gradient_defs is not None and gradient_id and int(np.count_nonzero(fg)) >= 120:
+        for axis in (1, 0):  # x first, then y
+            axis_len = tw if axis == 1 else th
+            bins = min(9, max(5, axis_len // 12))
+            edges = np.linspace(0, axis_len, bins + 1, dtype=int)
+            samples = []
+            positions = []
+            for bi in range(bins):
+                if axis == 1:
+                    region = fg[:, edges[bi]:edges[bi + 1]]
+                    pixels = small[:, edges[bi]:edges[bi + 1], :3][region]
+                else:
+                    region = fg[edges[bi]:edges[bi + 1], :]
+                    pixels = small[edges[bi]:edges[bi + 1], :, :3][region]
+                if len(pixels) < 4:
+                    continue
+                samples.append(np.median(pixels, axis=0))
+                positions.append((bi + 0.5) / bins)
+            if len(samples) < 5:
+                continue
+            sample_arr = np.asarray(samples, dtype=np.float32)
+            pos_arr = np.asarray(positions, dtype=np.float32)
+            predicted = np.column_stack([np.ones(len(pos_arr)), pos_arr]) @ np.linalg.lstsq(
+                np.column_stack([np.ones(len(pos_arr)), pos_arr]), sample_arr, rcond=None
+            )[0]
+            total_var = float(np.sum((sample_arr - sample_arr.mean(axis=0)) ** 2))
+            residual = float(np.sum((sample_arr - predicted) ** 2))
+            score = 1.0 - residual / max(total_var, 1.0)
+            span = float(np.linalg.norm(sample_arr[-1] - sample_arr[0]))
+            if score >= 0.94 and span >= 42.0 and score > gradient_score:
+                gradient_axis, gradient_samples, gradient_score = axis, sample_arr, score
+
+    if gradient_axis is not None:
+        mask = (fg.astype(np.uint8) * 255)
+        contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_TC89_KCOS)
+        d_cmds = []
+        vx, vy = w_pt / tw, h_pt / th
+        for cnt in contours:
+            if abs(cv2.contourArea(cnt)) < 3.0:
+                continue
+            approx = cv2.approxPolyDP(cnt, max(0.25, min(1.0, 0.0015 * cv2.arcLength(cnt, True))), True)
+            if len(approx) < 3:
+                continue
+            pts = approx.reshape(-1, 2)
+            seg = [f"M {x_off_pt + pts[0][0] * vx:.2f} {y_off_pt + pts[0][1] * vy:.2f}"]
+            seg.extend(f"L {x_off_pt + px * vx:.2f} {y_off_pt + py * vy:.2f}" for px, py in pts[1:])
+            seg.append("Z")
+            d_cmds.append(" ".join(seg))
+        if d_cmds:
+            stops = []
+            for si, color in enumerate(gradient_samples):
+                hx = rgb_tuple_to_hex(tuple(int(v) for v in np.clip(np.rint(color), 0, 255)))
+                stops.append(f'<stop offset="{si / (len(gradient_samples) - 1):.3f}" stop-color="{hx}"/>')
+            if gradient_axis == 1:
+                x1, y1, x2, y2 = x_off_pt, y_off_pt, x_off_pt + w_pt, y_off_pt
+            else:
+                x1, y1, x2, y2 = x_off_pt, y_off_pt, x_off_pt, y_off_pt + h_pt
+            gradient_defs.append(
+                f'<linearGradient id="{gradient_id}" gradientUnits="userSpaceOnUse" '
+                f'x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}">'
+                + "".join(stops) + '</linearGradient>'
+            )
+            opacity = float(np.median(small[:, :, 3][fg])) / 255.0
+            opacity_attr = f' fill-opacity="{opacity:.4f}"' if opacity < 0.999 else ""
+            return [f'<path fill="url(#{gradient_id})"{opacity_attr} fill-rule="evenodd" d="{" ".join(d_cmds)}"/>']
 
     # Avoid forcing two colours onto genuinely monochrome artwork. The previous
     # minimum of two clusters could create false colour fringes around simple logos.
@@ -1172,6 +1245,7 @@ def decompose_raster_to_editable_svg(
     # Layer 2: Decorative Borders, Crests, Seals, Logos & Signature Artwork
     # -------------------------------------------------------------------------
     layer2_artwork: List[str] = []
+    artwork_gradient_defs: List[str] = []
     artwork_erase_mask = np.zeros((img_h, img_w), dtype=np.uint8)
 
     # Separate crisp foreground artwork (>34 delta vs background) from soft watermarks/guilloche texture (8..32 delta)
@@ -1219,7 +1293,11 @@ def decompose_raster_to_editable_svg(
 
         ox_pt, oy_pt, ow_pt, oh_pt = bx * sx, by * sy, bw * sx, bh * sy
         if mode == "ocr":
-            for p_el in _trace_crop_to_paths(crop_rgba, ox_pt, oy_pt, ow_pt, oh_pt):
+            for p_el in _trace_crop_to_paths(
+                crop_rgba, ox_pt, oy_pt, ow_pt, oh_pt,
+                gradient_defs=artwork_gradient_defs,
+                gradient_id=f"Artwork_Gradient_{idx + 1}",
+            ):
                 layer2_artwork.append(f"    {p_el}")
         else:
             uri = _rgba_crop_to_data_uri(crop_rgba)
@@ -1308,6 +1386,7 @@ def decompose_raster_to_editable_svg(
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
         f'version="1.1" width="{page_w:.2f}" height="{page_h:.2f}" viewBox="0 0 {page_w:.2f} {page_h:.2f}">',
+        *(['  <defs>', *[f'    {definition}' for definition in artwork_gradient_defs], '  </defs>'] if artwork_gradient_defs else []),
         '  <g id="Layer_1_Background_And_Watermarks">',
         *layer1_bg,
         '  </g>',

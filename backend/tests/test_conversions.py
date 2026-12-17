@@ -1351,3 +1351,47 @@ def test_svg_raster_tracer_preserves_uniform_semitransparency():
     assert all('fill-opacity=' not in path for path in _trace_crop_to_paths(
         np.asarray(Image.new("RGBA", (100, 80), (30, 120, 210, 255))), 0, 0, 100, 80
     ) if path)
+
+
+
+def test_raster_svg_preserves_smooth_linear_gradient_as_editable_fill():
+    import numpy as np
+    from app.converters.vector_tracer import decompose_raster_to_editable_svg
+
+    height, width = 420, 520
+    pixels = np.full((height, width, 3), 255, dtype=np.uint8)
+    for x in range(100, 420):
+        t = (x - 100) / 319
+        pixels[110:310, x, :] = [
+            int(230 * (1 - t) + 20 * t),
+            int(40 + 150 * t),
+            int(60 + 80 * t),
+        ]
+
+    svg = decompose_raster_to_editable_svg(
+        Image.fromarray(pixels),
+        520,
+        420,
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=False),
+    )
+    assert "<linearGradient" in svg
+    assert 'fill="url(#Artwork_Gradient_' in svg
+    assert svg.count("<stop ") >= 5
+
+
+def test_raster_svg_keeps_flat_colour_artwork_as_solid_fill():
+    import numpy as np
+    from app.converters.vector_tracer import decompose_raster_to_editable_svg
+
+    pixels = np.full((420, 520, 3), 255, dtype=np.uint8)
+    pixels[110:310, 100:420, :] = [20, 80, 180]
+    svg = decompose_raster_to_editable_svg(
+        Image.fromarray(pixels),
+        520,
+        420,
+        mode="ocr",
+        options=ConversionOptions(auto_ocr=False, preserve_background=False),
+    )
+    assert "<linearGradient" not in svg
+    assert "fill=\"#1450B4\"" in svg or "fill=\"#1450B4\"".lower() in svg.lower()
