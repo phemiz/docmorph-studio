@@ -1533,3 +1533,122 @@ def test_mixed_image_and_vector_pdf_preserves_native_overlays(tmp_path: Path):
     assert svg.count("<path") >= 2
     assert "data:image/" in svg
     assert 'id="Layer_3_Shapes_And_Lines"' in svg
+
+
+def test_native_pdf_svg_preserves_clipping_paths_and_opacity(tmp_path: Path):
+    """Native PDF clipping paths and shape opacity should remain editable in SVG."""
+    source = tmp_path / "clipped_vector.pdf"
+    output = tmp_path / "clipped_vector.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=300, height=200)
+    page.draw_rect(
+        fitz.Rect(20, 20, 180, 160),
+        color=(0.1, 0.2, 0.8),
+        fill=(0.9, 0.1, 0.2),
+        fill_opacity=0.45,
+    )
+
+    # Append a real PDF clipping path to the page content stream.
+    content_xrefs = page.get_contents()
+    assert content_xrefs
+    content_xref = content_xrefs[-1]
+    original_stream = doc.xref_stream(content_xref) or b""
+    doc.update_stream(
+        content_xref,
+        original_stream + b"\nq 40 40 90 90 re W n 0 0 1 rg 0 0 220 180 re f Q\n",
+    )
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert "<clipPath" in svg
+    assert 'clip-path="url(#clip_1)"' in svg
+    assert "fill-opacity" in svg
+
+
+def test_svg_layer_normalizer_preserves_effect_definitions_and_group_state():
+    """Layer wrapping must not detach masks, clips, opacity, or blend styling."""
+    from app.converters.vector_tracer import normalize_svg_to_coreldraw_layers
+
+    source_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" '
+        'viewBox="0 0 200 100">'
+        '<defs>'
+        '<clipPath id="clipA"><rect x="10" y="10" width="80" height="80"/></clipPath>'
+        '<mask id="maskA"><rect width="100%" height="100%" fill="white"/>'
+        '<circle cx="50" cy="50" r="15" fill="black"/></mask>'
+        '</defs>'
+        '<g id="outer" opacity="0.6" '
+        'style="isolation:isolate;mix-blend-mode:multiply" clip-path="url(#clipA)">'
+        '<g id="inner" mask="url(#maskA)">'
+        '<path d="M0 0 H100 V100 H0 Z" fill="#ff0000"/>'
+        '</g></g></svg>'
+    )
+
+    normalized = normalize_svg_to_coreldraw_layers(source_svg)
+    assert '<clipPath id="clipA"' in normalized
+    assert 'clip-path="url(#clipA)"' in normalized
+    assert '<mask id="maskA"' in normalized
+    assert 'mask="url(#maskA)"' in normalized
+    assert 'opacity="0.6"' in normalized
+    assert "mix-blend-mode:multiply" in normalized
+    assert "isolation:isolate" in normalized
+
+
+def test_native_pdf_transparency_group_exports_editable_children_and_alpha(tmp_path: Path):
+    """An isolated PDF transparency group should retain vector children and alpha."""
+    source = tmp_path / "transparency_group.pdf"
+    output = tmp_path / "transparency_group.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=300, height=200)
+
+    # Build a small Form XObject with a genuine PDF transparency group and
+    # a shared alpha graphics state, then invoke it from the page resources.
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        "<< /Type /ExtGState /ca 0.5 /CA 0.5 >>",
+    )
+    form = doc.get_new_xref()
+    doc.update_object(
+        form,
+        f"<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 300 200] "
+        f"/Resources << /ExtGState << /GS1 {graphics_state} 0 R >> >> "
+        f"/Group << /S /Transparency /I true /K false >> >>",
+    )
+    doc.update_stream(
+        form,
+        b"q /GS1 gs 1 0 0 rg 20 20 130 130 re f "
+        b"0 0 1 rg 80 50 130 130 re f Q",
+    )
+    doc.xref_set_key(
+        page.xref,
+        "Resources",
+        f"<< /XObject << /Fm1 {form} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(content, b"/Fm1 Do")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert svg.count("<path") >= 2
+    assert svg.count('fill-opacity=".5"') >= 2
