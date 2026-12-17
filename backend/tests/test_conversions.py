@@ -1855,3 +1855,78 @@ def test_native_pdf_luminosity_soft_mask_uses_default_black_backdrop(tmp_path: P
     assert 'mask="url(#mask_1)"' in svg
     assert 'fill="#a6a6a6"' in svg
     assert 'fill="#000000"' in svg
+
+
+def test_native_pdf_multiple_luminosity_masks_share_backdrop_safely(tmp_path: Path):
+    """Multiple masks can be patched together when their backdrop is identical."""
+    def export_two_masks(name: str, backdrop_values: tuple[str, str]):
+        source = tmp_path / f"{name}.pdf"
+        output = tmp_path / f"{name}.svg"
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=220)
+        graphics_states = []
+        for index, backdrop_value in enumerate(backdrop_values, start=1):
+            form = doc.get_new_xref()
+            doc.update_object(
+                form,
+                "<< /Type /XObject /Subtype /Form /FormType 1 "
+                "/BBox [0 0 120 160] "
+                "/Group << /S /Transparency /CS /DeviceGray >> >>",
+            )
+            doc.update_stream(
+                form,
+                f"q {0.35 * index} g 0 0 120 160 re f Q".encode(),
+            )
+            soft_mask = doc.get_new_xref()
+            doc.update_object(
+                soft_mask,
+                f"<< /S /Luminosity /G {form} 0 R /BC [{backdrop_value}] >>",
+            )
+            graphics_state = doc.get_new_xref()
+            doc.update_object(
+                graphics_state,
+                f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+            )
+            graphics_states.append(graphics_state)
+
+        resources = doc.get_new_xref()
+        doc.update_object(
+            resources,
+            f"<< /ExtGState << /GS1 {graphics_states[0]} 0 R "
+            f"/GS2 {graphics_states[1]} 0 R >> >>",
+        )
+        content_xref = doc.get_new_xref()
+        doc.update_object(content_xref, "<<>>")
+        doc.update_stream(
+            content_xref,
+            b"q 1 0 0 rg 10 20 150 170 re f /GS1 gs "
+            b"0 0 1 rg 10 20 150 170 re f Q "
+            b"q /GS2 gs 200 20 150 170 re f Q",
+        )
+        doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+        doc.xref_set_key(page.xref, "Contents", f"{content_xref} 0 R")
+        doc.save(source)
+        doc.close()
+
+        warnings = []
+        pdf_to_svg(
+            source,
+            output,
+            mode="exact",
+            options=ConversionOptions(auto_ocr=False),
+            warnings=warnings,
+        )
+        return output.read_text(encoding="utf-8"), warnings
+
+    same_svg, same_warnings = export_two_masks("same_backdrop_masks", ("0.2", "0.2"))
+    assert same_svg.count('mask-type="luminance"') == 2
+    assert same_svg.count('fill="#333333"') == 2
+    assert "<rect" in same_svg
+    assert not any("different backdrop colours" in warning for warning in same_warnings)
+
+    different_svg, different_warnings = export_two_masks(
+        "different_backdrop_masks", ("0.2", "0.8")
+    )
+    assert different_svg.count('mask-type="luminance"') == 2
+    assert different_svg.count('fill="white"') == 2
+    assert any("different backdrop colours" in warning for warning in different_warnings)

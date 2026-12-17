@@ -709,70 +709,86 @@ def _apply_pdf_luminosity_mask_backdrop(
 
     if not luminosity_masks or not svg_masks:
         return svg_text
-    if len(luminosity_masks) != 1 or len(svg_masks) != 1:
+    if len(luminosity_masks) != len(svg_masks):
         warnings.append(
-            f"PDF page {page_number}: multiple luminosity soft masks were found; "
-            "their backdrop colours were left unchanged because a reliable PDF-to-SVG "
-            "mask mapping was not available."
+            f"PDF page {page_number}: the number of PDF luminosity masks does not "
+            "match the exported SVG masks; backdrop colours were left unchanged."
         )
         return svg_text
 
-    _, components, color_space = luminosity_masks[0]
-    expected_components = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
-    if expected_components is None or len(components) != expected_components:
-        warnings.append(
-            f"PDF page {page_number}: luminosity soft-mask /BC uses an unsupported "
-            "or unresolved colour space; its SVG backdrop was left unchanged."
-        )
-        return svg_text
-    if color_space == "DeviceGray":
-        rgb = [int(round(components[0] * 255))] * 3
-    else:
-        rgb = [int(round(value * 255)) for value in components]
+    backdrops = []
+    for _, components, color_space in luminosity_masks:
+        expected_components = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+        if expected_components is None or len(components) != expected_components:
+            warnings.append(
+                f"PDF page {page_number}: luminosity soft-mask /BC uses an unsupported "
+                "or unresolved colour space; SVG backdrops were left unchanged."
+            )
+            return svg_text
+        if color_space == "DeviceGray":
+            rgb = [int(round(components[0] * 255))] * 3
+        else:
+            rgb = [int(round(value * 255)) for value in components]
+        backdrops.append("#{0:02x}{1:02x}{2:02x}".format(*rgb))
 
-    backdrop = "#{:02x}{:02x}{:02x}".format(*rgb)
-    mask_id = svg_masks[0]
-    contents_id = f"{mask_id}_contents"
-    contents_start = re.search(
-        rf'<g\b[^>]*\bid=["\']{re.escape(contents_id)}["\'][^>]*>',
-        svg_text,
-        flags=re.IGNORECASE,
-    )
-    if not contents_start:
+    if len(set(backdrops)) != 1:
         warnings.append(
-            f"PDF page {page_number}: the exported luminosity-mask contents could not "
-            "be located; its /BC backdrop was left unchanged."
+            f"PDF page {page_number}: multiple luminosity soft masks use different "
+            "backdrop colours; their SVG backdrops were left unchanged because a "
+            "reliable PDF-to-SVG mask mapping was not available."
         )
         return svg_text
 
-    mask_start = re.search(
-        rf'<mask\b[^>]*\bid=["\']{re.escape(mask_id)}["\'][^>]*>',
-        svg_text[contents_start.end():],
-        flags=re.IGNORECASE,
-    )
-    if not mask_start:
-        return svg_text
-    contents_end = contents_start.end() + mask_start.start()
-    contents = svg_text[contents_start.end():contents_end]
-    backdrop_rect = re.compile(
-        r'(<rect\b[^>]*\bfill=["\'])white(["\'][^>]*/?>)',
-        flags=re.IGNORECASE,
-    )
-    updated_contents, replacements = backdrop_rect.subn(
-        rf'\g<1>{backdrop}\g<2>', contents, count=1
-    )
-    if replacements != 1:
-        warnings.append(
-            f"PDF page {page_number}: PyMuPDF's luminosity-mask backdrop rectangle "
-            "was not found; its /BC backdrop was left unchanged."
+    backdrop = backdrops[0]
+    updated_svg = svg_text
+    for mask_id in svg_masks:
+        contents_id = f"{mask_id}_contents"
+        contents_start = re.search(
+            rf'<g\b[^>]*\bid=["\']{re.escape(contents_id)}["\'][^>]*>',
+            updated_svg,
+            flags=re.IGNORECASE,
         )
-        return svg_text
+        if not contents_start:
+            warnings.append(
+                f"PDF page {page_number}: exported luminosity-mask contents could not "
+                "be located; SVG backdrops were left unchanged."
+            )
+            return svg_text
 
-    return (
-        svg_text[:contents_start.end()]
-        + updated_contents
-        + svg_text[contents_end:]
-    )
+        mask_start = re.search(
+            rf'<mask\b[^>]*\bid=["\']{re.escape(mask_id)}["\'][^>]*>',
+            updated_svg[contents_start.end():],
+            flags=re.IGNORECASE,
+        )
+        if not mask_start:
+            warnings.append(
+                f"PDF page {page_number}: an exported luminosity-mask definition could "
+                "not be located; SVG backdrops were left unchanged."
+            )
+            return svg_text
+        contents_end = contents_start.end() + mask_start.start()
+        contents = updated_svg[contents_start.end():contents_end]
+        backdrop_rect = re.compile(
+            r'(<rect\b[^>]*\bfill=["\'])white(["\'][^>]*/?>)',
+            flags=re.IGNORECASE,
+        )
+        updated_contents, replacements = backdrop_rect.subn(
+            rf'\g<1>{backdrop}\g<2>', contents, count=1
+        )
+        if replacements != 1:
+            warnings.append(
+                f"PDF page {page_number}: PyMuPDF's luminosity-mask backdrop rectangle "
+                "was not found; SVG backdrops were left unchanged."
+            )
+            return svg_text
+
+        updated_svg = (
+            updated_svg[:contents_start.end()]
+            + updated_contents
+            + updated_svg[contents_end:]
+        )
+
+    return updated_svg
 
 
 def image_to_svg(
