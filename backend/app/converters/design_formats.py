@@ -655,21 +655,6 @@ def _apply_pdf_luminosity_mask_backdrop(
         kind, value = doc.xref_get_key(xref, "S")
         if kind != "name" or value != "/Luminosity":
             continue
-        bc_kind, bc_value = doc.xref_get_key(xref, "BC")
-        if bc_kind != "array":
-            continue
-        try:
-            components = [
-                float(item)
-                for item in re.findall(
-                    r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?",
-                    bc_value,
-                )
-            ]
-        except (TypeError, ValueError):
-            continue
-        if not components or not all(0.0 <= item <= 1.0 for item in components):
-            continue
 
         group_kind, group_value = doc.xref_get_key(xref, "G")
         color_space = None
@@ -683,6 +668,35 @@ def _apply_pdf_luminosity_mask_backdrop(
                 )
                 if cs_match:
                     color_space = cs_match.group(1)
+
+        bc_kind, bc_value = doc.xref_get_key(xref, "BC")
+        if bc_kind == "null":
+            component_count = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+            if component_count is None:
+                warnings.append(
+                    f"PDF page {page_number}: luminosity soft mask omits /BC and "
+                    "uses an unsupported or unresolved colour space; its SVG "
+                    "backdrop was left unchanged."
+                )
+                continue
+            # PDF default backdrop colour is zero for each component.
+            components = [0.0] * component_count
+        elif bc_kind == "array":
+            try:
+                components = [
+                    float(item)
+                    for item in re.findall(
+                        r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?",
+                        bc_value,
+                    )
+                ]
+            except (TypeError, ValueError):
+                continue
+            if not components or not all(0.0 <= item <= 1.0 for item in components):
+                continue
+        else:
+            continue
+
         luminosity_masks.append((xref, components, color_space))
 
     svg_masks = []
