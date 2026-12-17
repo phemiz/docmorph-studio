@@ -1457,3 +1457,44 @@ def test_transparent_png_upload_preserves_alpha_in_layered_svg(tmp_path: Path):
     assert 'id="Page_Background"' not in svg
     assert 'id="Layer_2_Borders_And_Artwork"' in svg
     assert 'fill-opacity="0.5020"' in svg or 'fill-opacity="0.502"' in svg
+
+
+def test_native_vector_pdf_exports_editable_paths_and_opacity(tmp_path: Path):
+    """Native PDF artwork must stay vector instead of passing through raster tracing."""
+    import fitz
+    from app.converters.design_formats import pdf_to_svg
+
+    source = tmp_path / "native_vector_artwork.pdf"
+    output = tmp_path / "native_vector_artwork.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=300)
+    page.draw_rect(
+        fitz.Rect(40, 40, 220, 180),
+        color=(0.1, 0.2, 0.8),
+        fill=(0.9, 0.1, 0.2),
+        fill_opacity=0.5,
+        width=2,
+    )
+    page.draw_circle(
+        fitz.Point(300, 120),
+        55,
+        color=(0.1, 0.6, 0.2),
+        fill=(0.1, 0.8, 0.3),
+        fill_opacity=1,
+    )
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert 'id="Layer_3_Shapes_And_Lines"' in svg
+    assert svg.count("<path") >= 2
+    assert "fill-opacity" in svg
+    assert "data:image/" not in svg
