@@ -429,6 +429,14 @@ def _trace_crop_to_paths(
     label_map = np.full((th, tw), -1, dtype=np.int32)
     label_map[fg] = labels_fg.flatten()
     centers_u8 = np.clip(np.rint(centers), 0, 255).astype(np.uint8)
+    alpha_values = small[:, :, 3][fg].astype(np.float32)
+    alpha_medians = np.zeros(k, dtype=np.float32)
+    for color_id in range(k):
+        color_alpha = alpha_values[labels_fg.flatten() == color_id]
+        if len(color_alpha):
+            # Ignore anti-aliased edge pixels when estimating the source fill opacity.
+            solid_alpha = color_alpha[color_alpha >= 160]
+            alpha_medians[color_id] = float(np.median(solid_alpha if len(solid_alpha) else color_alpha)) / 255.0
     counts = np.bincount(labels_fg.flatten(), minlength=k)
     order = np.argsort(-counts)
 
@@ -460,7 +468,9 @@ def _trace_crop_to_paths(
             seg.append("Z")
             d_cmds.append(" ".join(seg))
         if d_cmds:
-            paths.append(f'<path fill="{fill_hex}" fill-rule="evenodd" d="{" ".join(d_cmds)}"/>')
+            opacity = float(np.clip(alpha_medians[cid], 0.0, 1.0))
+            opacity_attr = f' fill-opacity="{opacity:.4f}"' if opacity < 0.999 else ""
+            paths.append(f'<path fill="{fill_hex}"{opacity_attr} fill-rule="evenodd" d="{" ".join(d_cmds)}"/>')
     return paths
 
 

@@ -1335,3 +1335,19 @@ def test_svg_raster_tracer_retains_curved_contour_detail():
     # A rounded contour should retain many points, not collapse into a rough polygon.
     line_points = sum(path.count(" L ") for path in paths)
     assert line_points >= 12, f"curve was oversimplified to {line_points} line segments"
+
+
+def test_svg_raster_tracer_preserves_uniform_semitransparency():
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from app.converters.vector_tracer import _trace_crop_to_paths
+
+    image = Image.new("RGBA", (100, 80), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((10, 10, 90, 70), fill=(30, 120, 210, 128))
+    paths = _trace_crop_to_paths(np.asarray(image), 0, 0, 100, 80)
+    assert paths
+    assert any('fill-opacity="0.5020"' in path for path in paths), paths
+    assert all('fill-opacity=' not in path for path in _trace_crop_to_paths(
+        np.asarray(Image.new("RGBA", (100, 80), (30, 120, 210, 255))), 0, 0, 100, 80
+    ) if path)
