@@ -15,7 +15,7 @@ numpy
 python-pptx
 openpyxl
 ebooklib
-pywin32
+pywin32; sys_platform == "win32"
 rapidocr-onnxruntime
 psd-tools
 pytoshop
