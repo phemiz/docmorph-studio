@@ -622,18 +622,17 @@ def _is_image_dominated_page(page: fitz.Page) -> bool:
         (fitz.Rect(im["bbox"]).width * fitz.Rect(im["bbox"]).height for im in imgs if im.get("bbox")),
         default=0.0,
     )
-    txt_len = len(page.get_text("text").strip())
     try:
         drawings_count = len(page.get_drawings())
     except Exception:
         drawings_count = 0
 
-    # A large scan with little/no text is only considered raster-dominated when
-    # it has few native vector drawings. Mixed pages can legitimately have no
-    # text layer, so inspect vector overlays before classifying them as scans.
-    if txt_len < 25 and drawings_count < 4:
-        return True
-    return (max_img_area / page_area) >= 0.70 and drawings_count < 4
+    # Text can be absent on mixed pages, so use native vector content as the
+    # deciding signal: preserve any page that combines a raster image with PDF
+    # drawing commands instead of flattening those drawings through tracing.
+    if drawings_count > 0:
+        return False
+    return (max_img_area / page_area) >= 0.70
 
 
 def image_to_svg(
