@@ -654,6 +654,17 @@ def _apply_pdf_luminosity_mask_backdrop(
     # Walk only indirect objects reachable from this page's resource dictionary.
     # Scanning the whole document incorrectly mixes masks from unrelated pages.
     resource_kind, resource_value = doc.xref_get_key(page_xref, "Resources")
+    ancestor_xref = page_xref
+    visited_ancestors: Set[int] = set()
+    while resource_kind == "null" and ancestor_xref not in visited_ancestors:
+        visited_ancestors.add(ancestor_xref)
+        parent_kind, parent_value = doc.xref_get_key(ancestor_xref, "Parent")
+        if parent_kind != "xref":
+            break
+        ancestor_xref = int(parent_value.split()[0])
+        resource_kind, resource_value = doc.xref_get_key(
+            ancestor_xref, "Resources"
+        )
     if resource_kind == "null":
         return svg_text
 
@@ -676,6 +687,22 @@ def _apply_pdf_luminosity_mask_backdrop(
             for ref in re.findall(r"(\d+)\s+\d+\s+R", object_text)
             if int(ref) not in reachable
         )
+
+    # Inline soft-mask dictionaries are not xrefs and cannot be paired safely
+    # with PyMuPDF's generated SVG mask IDs yet. Detect them and fail closed.
+    for xref in reachable:
+        object_text = doc.xref_object(xref)
+        if re.search(
+            r"/SMask\s*<<(?:(?!>>).)*?/S\s*/Luminosity\b",
+            object_text,
+            flags=re.DOTALL,
+        ):
+            warnings.append(
+                f"PDF page {page_number}: an inline luminosity soft-mask dictionary "
+                "was found; its SVG backdrop was left unchanged because reliable "
+                "mask mapping is not yet supported."
+            )
+            return svg_text
 
     luminosity_masks: List[Tuple[int, List[float], Optional[str]]] = []
     for xref in sorted(reachable):
