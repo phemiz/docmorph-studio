@@ -2048,3 +2048,59 @@ def test_native_pdf_luminosity_mask_uses_inherited_page_resources(tmp_path: Path
     svg = output.read_text(encoding="utf-8")
     assert '<mask id="mask_1" mask-type="luminance">' in svg
     assert 'fill="#666666"' in svg
+
+
+
+def test_native_pdf_inline_luminosity_soft_mask_backdrop_is_preserved(tmp_path: Path):
+    """Inline ExtGState /SMask dictionaries should preserve their explicit /BC."""
+    source = tmp_path / "inline_luminosity_soft_mask.pdf"
+    output = tmp_path / "inline_luminosity_soft_mask.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+    mask_form = doc.get_new_xref()
+    doc.update_object(
+        mask_form,
+        "<< /Type /XObject /Subtype /Form /FormType 1 "
+        "/BBox [0 0 160 140] "
+        "/Group << /S /Transparency /CS /DeviceGray >> >>",
+    )
+    doc.update_stream(mask_form, b"q 0.65 g 0 0 160 140 re f Q")
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        f"<< /Type /ExtGState /SMask << /S /Luminosity "
+        f"/G {mask_form} 0 R /BC [0.4] >> >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 180 140 re f "
+        b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    warnings = []
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+        warnings=warnings,
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert '<mask id="mask_1" mask-type="luminance">' in svg
+    assert 'mask="url(#mask_1)"' in svg
+    assert 'fill="#a6a6a6"' in svg
+    assert 'fill="#666666"' in svg
+    assert not any("inline luminosity soft-mask" in warning for warning in warnings)

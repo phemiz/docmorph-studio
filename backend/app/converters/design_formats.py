@@ -688,22 +688,6 @@ def _apply_pdf_luminosity_mask_backdrop(
             if int(ref) not in reachable
         )
 
-    # Inline soft-mask dictionaries are not xrefs and cannot be paired safely
-    # with PyMuPDF's generated SVG mask IDs yet. Detect them and fail closed.
-    for xref in reachable:
-        object_text = doc.xref_object(xref)
-        if re.search(
-            r"/SMask\s*<<(?:(?!>>).)*?/S\s*/Luminosity\b",
-            object_text,
-            flags=re.DOTALL,
-        ):
-            warnings.append(
-                f"PDF page {page_number}: an inline luminosity soft-mask dictionary "
-                "was found; its SVG backdrop was left unchanged because reliable "
-                "mask mapping is not yet supported."
-            )
-            return svg_text
-
     luminosity_masks: List[Tuple[int, List[float], Optional[str]]] = []
     for xref in sorted(reachable):
         kind, value = doc.xref_get_key(xref, "S")
@@ -751,6 +735,63 @@ def _apply_pdf_luminosity_mask_backdrop(
         else:
             continue
 
+        luminosity_masks.append((xref, components, color_space))
+
+    # ExtGState objects commonly contain /SMask as an inline dictionary.
+    # Ask MuPDF for that top-level value, then resolve its indirect /G Form
+    # XObject and direct /BC array without scanning nested dictionaries.
+    for xref in sorted(reachable):
+        smask_kind, smask_value = doc.xref_get_key(xref, "SMask")
+        if smask_kind != "dict" or not re.search(
+            r"/S\s*/Luminosity\b", smask_value
+        ):
+            continue
+
+        group_match = re.search(r"/G\s+(\d+)\s+\d+\s+R", smask_value)
+        if not group_match:
+            warnings.append(
+                f"PDF page {page_number}: an inline luminosity soft mask has no "
+                "resolvable /G Form XObject; SVG backdrops were left unchanged."
+            )
+            return svg_text
+        group_xref = int(group_match.group(1))
+        group_dict_kind, group_dict = doc.xref_get_key(group_xref, "Group")
+        color_space = None
+        if group_dict_kind == "dict":
+            cs_match = re.search(
+                r"/CS\s*/(DeviceGray|DeviceRGB)\b", group_dict
+            )
+            if cs_match:
+                color_space = cs_match.group(1)
+
+        bc_match = re.search(r"/BC\s*\[([^\]]*)\]", smask_value)
+        if bc_match:
+            try:
+                components = [
+                    float(item)
+                    for item in re.findall(
+                        r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?",
+                        bc_match.group(1),
+                    )
+                ]
+            except ValueError:
+                components = []
+        else:
+            component_count = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+            components = [0.0] * component_count if component_count else []
+
+        expected_components = {"DeviceGray": 1, "DeviceRGB": 3}.get(color_space)
+        if (
+            expected_components is None
+            or len(components) != expected_components
+            or not all(0.0 <= item <= 1.0 for item in components)
+        ):
+            warnings.append(
+                f"PDF page {page_number}: an inline luminosity soft mask uses an "
+                "unsupported or unresolved colour space or /BC value; SVG "
+                "backdrops were left unchanged."
+            )
+            return svg_text
         luminosity_masks.append((xref, components, color_space))
 
     svg_masks = []
