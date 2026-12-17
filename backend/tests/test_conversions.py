@@ -19,6 +19,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.converters.design_formats import pdf_to_svg
 from app.converters.forward import convert_to_pdf
 from app.converters.inspector import inspect_document
 from app.converters.reverse import convert_pdf_to_doc
@@ -1694,3 +1695,105 @@ def test_native_pdf_image_soft_mask_is_preserved_in_svg(tmp_path: Path):
     # original colour image remains a separate embedded SVG image.
     assert svg.count("<image") >= 3
     assert "data:image/png;base64" in svg
+
+
+def test_native_pdf_blend_mode_is_preserved_as_svg_style(tmp_path: Path):
+    """PDF blend modes should remain attached to their editable SVG artwork."""
+    source = tmp_path / "blend_mode.pdf"
+    output = tmp_path / "blend_mode.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        "<< /Type /ExtGState /BM /Multiply /ca 0.8 /CA 0.8 >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 130 120 re f "
+        b"/GS1 gs 0 0 1 rg 80 50 130 120 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert svg.count("<path") >= 2
+    assert "mix-blend-mode:multiply" in svg
+
+
+def test_native_pdf_luminosity_soft_mask_is_exported_as_luminance_mask(
+    tmp_path: Path,
+):
+    """PDF luminosity soft masks should retain their SVG luminance semantics."""
+    source = tmp_path / "luminosity_soft_mask.pdf"
+    output = tmp_path / "luminosity_soft_mask.svg"
+
+    doc = fitz.open()
+    page = doc.new_page(width=240, height=180)
+
+    mask_form = doc.get_new_xref()
+    doc.update_object(
+        mask_form,
+        "<< /Type /XObject /Subtype /Form /FormType 1 "
+        "/BBox [0 0 160 140] "
+        "/Group << /S /Transparency /CS /DeviceGray >> >>",
+    )
+    doc.update_stream(
+        mask_form,
+        b"q 0.65 g 0 0 160 140 re f Q",
+    )
+    soft_mask = doc.get_new_xref()
+    doc.update_object(
+        soft_mask,
+        f"<< /S /Luminosity /G {mask_form} 0 R /BC [0.25] >>",
+    )
+    graphics_state = doc.get_new_xref()
+    doc.update_object(
+        graphics_state,
+        f"<< /Type /ExtGState /SMask {soft_mask} 0 R >>",
+    )
+    resources = doc.get_new_xref()
+    doc.update_object(
+        resources,
+        f"<< /ExtGState << /GS1 {graphics_state} 0 R >> >>",
+    )
+    content = doc.get_new_xref()
+    doc.update_object(content, "<<>>")
+    doc.update_stream(
+        content,
+        b"q 1 0 0 rg 20 20 180 140 re f "
+        b"/GS1 gs 0 0 1 rg 20 20 180 140 re f Q",
+    )
+    doc.xref_set_key(page.xref, "Resources", f"{resources} 0 R")
+    doc.xref_set_key(page.xref, "Contents", f"{content} 0 R")
+    doc.save(source)
+    doc.close()
+
+    pdf_to_svg(
+        source,
+        output,
+        mode="exact",
+        options=ConversionOptions(auto_ocr=False),
+    )
+
+    svg = output.read_text(encoding="utf-8")
+    assert '<mask id="mask_1" mask-type="luminance">' in svg
+    assert 'mask="url(#mask_1)"' in svg
+    assert 'fill="#a6a6a6"' in svg
